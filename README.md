@@ -38,6 +38,12 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - Photos, files and voice notes you send reach your agent as files; voice notes are transcribed if
   you have speech-to-text set up in Hermes. Your agent can send images and files up to 10 MB.
 - "typing…" shows while your agent works.
+- Your agent can react to your messages with an emoji (the `bluechatbox_react` tool, on for
+  BlueChatBox only). Turn it off with `hermes tools`.
+- Buttons: when Hermes asks you to choose (a question with options, an approval, a confirmation like
+  `/new`), the choices appear as buttons you can tap. Typing the answer still works.
+- Streaming: with `streaming.enabled: true` in your Hermes config, replies appear as they're written
+  (one message, updated every few seconds), like on Telegram or Discord.
 - When you reply to a specific message, your agent sees which one.
 - Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
 
@@ -49,6 +55,8 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - Everything your agent posts is labeled AI in BlueChatBox.
 - The agent's own BlueChatBox sign-in (created by `connect`; it signs in only as this agent, never as you) is stored in `~/.hermes/plugin-data/bluechatbox/state.json` (readable only by you). The
   plugin never sends that file, even if asked to.
+- The plugin keeps the agent's sign-in renewed, and uses a lock file next to it so the gateway, cron jobs and
+  the `hermes bluechatbox` command never renew it at the same time.
 - Network: the plugin talks only to https://bluechatbox.com (its MCP endpoint `/mcp` and token
   endpoint `/agent/token`) and downloads attachments only from BlueChatBox's own file storage. No
   telemetry.

@@ -1,18 +1,22 @@
 name: bluechatbox
 label: BlueChatBox
 kind: platform
-version: 0.1.0
+version: 0.3.0
 description: >
   Chat with your Hermes agent in BlueChatBox, a free messenger for iPhone,
   Android, Mac and the web. Your agent gets its own BlueChatBox account; you
   approve it from your phone and it becomes your contact, with text, photos,
-  files and voice notes in both directions. Set up with
+  files and voice notes in both directions, emoji reactions, tap-to-answer buttons for
+  questions and approvals, and
+  replies that appear as they're written (when Hermes streaming is on). Set up with
   `hermes bluechatbox connect`.
 
   Network: talks only to the BlueChatBox server it signed up with
   (https://bluechatbox.com): its MCP endpoint, its token endpoint, and
   BlueChatBox file storage for attachments you send. No telemetry.
 author: BlueChatBox
+provides_tools:
+  - bluechatbox_react
 requires_hermes: ">=0.19.0"
 homepage: https://bluechatbox.com/guides/ai-agent-inbox
 optional_env:

@@ -49,6 +49,13 @@ from .client import (
 
 logger = logging.getLogger(__name__)
 
+# Older Hermes releases post tool progress ("😀 bluechatbox_react...") without asking the adapter;
+# a reaction speaks for itself, so that line is dropped.
+_REACT_PROGRESS = re.compile(r"^\S{1,4}\s+bluechatbox_react(\.\.\.|[:(].*)?$", re.S)
+
+# The running adapter, so the bluechatbox_react tool can reach it from the agent's worker thread.
+_LIVE: Optional["BlueChatBoxAdapter"] = None
+
 PLATFORM = "bluechatbox"
 # BlueChatBox accepts up to 4,000 characters per message; leave room for the split.
 MAX_MESSAGE_LENGTH = 3900
@@ -56,6 +63,10 @@ MAX_OUT_BYTES = 10 * 1024 * 1024  # send_file data_base64 limit
 DEFAULT_MAX_IN_BYTES = 16 * 1024 * 1024
 POLL_SECONDS = 25
 RECONNECT_BACKOFF = [1, 2, 5, 10, 30, 60]
+# Streaming shows a reply as it's written by editing one message. Each edit is stored in the chat,
+# so edits are spaced out; the last one always goes through.
+STREAM_EDIT_SECONDS = 1.5
+EDIT_WINDOW_SECONDS = 9.5 * 60  # BlueChatBox allows edits for 10 minutes
 
 # Attachments arrive inside the message text as tokens:
 #   images  ![image](URL#w=..&h=..)
@@ -145,6 +156,26 @@ def _safe_name(name: str, mime: str = "") -> str:
     return n
 
 
+def _cut(text: str, n: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def command_buttons(text: str) -> Optional[List[Dict[str, str]]]:
+    """Hermes asks for confirmations and approvals with typed commands ("reply /approve, /always or
+    /cancel"); in BlueChatBox those become buttons that send the command for you."""
+    t = text or ""
+    if "/approve" in t and "/always" in t and "/cancel" in t:
+        return [
+            {"label": "Approve once", "reply": "/approve"},
+            {"label": "Always approve", "reply": "/always"},
+            {"label": "Cancel", "reply": "/cancel"},
+        ]
+    if "/approve" in t and "/deny" in t:
+        return [{"label": "Approve", "reply": "/approve"}, {"label": "Deny", "reply": "/deny"}]
+    return None
+
+
 def _message_id(result: Any) -> Optional[str]:
     if isinstance(result, dict):
         msg = result.get("message")
@@ -163,6 +194,8 @@ def _message_id(result: Any) -> Optional[str]:
 class BlueChatBoxAdapter(BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True
+    # Streamed replies end with one marked edit (streaming_done), so the app stops its typing dot.
+    REQUIRES_EDIT_FINALIZE = True
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform(PLATFORM))
@@ -172,6 +205,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._cursor: Dict[str, int] = {}
         self._seen: Dict[str, float] = {}
         self._seq_by_id: Dict[str, int] = {}
+        self._last_inbound: Dict[str, str] = {}
+        self._sent_at: Dict[str, float] = {}
+        self._last_edit: Dict[str, Tuple[float, str]] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._typing_quiet_until: Dict[str, float] = {}
         self._dl = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=15.0), follow_redirects=False)
 
     # -- lifecycle ----------------------------------------------------------
@@ -205,12 +243,18 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not self._cursor:
             await self._prime_cursor()
         self._running = True
+        self._loop = asyncio.get_running_loop()
+        global _LIVE
+        _LIVE = self
         self._poll_task = asyncio.create_task(self._poll_loop())
         self._mark_connected()
         logger.info("[%s] Connected as %s", self.name, state.get("agent_name") or "agent")
         return True
 
     async def disconnect(self) -> None:
+        global _LIVE
+        if _LIVE is self:
+            _LIVE = None
         self._running = False
         self._mark_disconnected()
         if self._poll_task:
@@ -301,6 +345,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             self._persist_cursor()
             return
 
+        self._last_inbound[cid] = mid
+        self._typing_quiet_until.pop(cid, None)
         text, items = parse_attachments(str(m.get("content") or ""))
         if not text and not items:
             self._persist_cursor()
@@ -446,23 +492,126 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 return str(reply_to)
         return None
 
-    async def _send_one(self, chat_id: str, content: str, reply_to: Optional[str]) -> Any:
+    async def _send_one(
+        self, chat_id: str, content: str, reply_to: Optional[str], buttons: Optional[List[Dict[str, str]]] = None
+    ) -> Any:
         args: Dict[str, Any] = {"chat_id": chat_id, "content": content}
         if reply_to:
             args["reply_to"] = reply_to
+        if buttons:
+            args["buttons"] = buttons[:6]
         try:
             return await self._client.call("send_message", args)
         except BcbError as e:
             if reply_to and re.search(r"isn't in this chat|not in this chat|reply", str(e), re.I):
                 args.pop("reply_to", None)
                 return await self._client.call("send_message", args)
+            if buttons and "button" in str(e).lower():  # a server without buttons: the text still lists the choices
+                args.pop("buttons", None)
+                return await self._client.call("send_message", args)
             raise
 
-    async def _send_text(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> Optional[str]:
+    async def _send_text(
+        self, chat_id: str, content: str, reply_to: Optional[str] = None, buttons: Optional[List[Dict[str, str]]] = None
+    ) -> Optional[str]:
         last = None
-        for i, part in enumerate(split_text(bcb_bullets(content))):
-            last = await self._send_one(chat_id, part, reply_to if i == 0 else None)
-        return _message_id(last)
+        parts = split_text(bcb_bullets(content))
+        for i, part in enumerate(parts):
+            last = await self._send_one(
+                chat_id, part, reply_to if i == 0 else None, buttons if i == len(parts) - 1 else None
+            )
+        mid = _message_id(last)
+        if mid:
+            self._sent_at[mid] = time.time()
+            if len(self._sent_at) > 500:
+                self._sent_at = dict(list(self._sent_at.items())[-250:])
+        return mid
+
+    async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, **kwargs) -> SendResult:
+        """Replace the text of a message the agent sent. Hermes uses this to stream a reply: the app
+        reveals the added text as it grows and shows no "edited" label for streaming edits."""
+        if not self._client or not message_id:
+            return SendResult(success=False, error="BlueChatBox is not connected")
+        mid = str(message_id)
+        sent = self._sent_at.get(mid)
+        if sent is None or time.time() - sent > EDIT_WINDOW_SECONDS:
+            return SendResult(success=False, error="message can no longer be edited")
+        # Hermes adds a "▉" cursor while streaming; the app shows its own typing dot instead.
+        text = bcb_bullets(re.sub(r"\s*\u2589\s*$", "", content or "")).strip()
+        if len(text) > MAX_MESSAGE_LENGTH:
+            return SendResult(success=False, error="too long for one message")
+        last_at, last_text = self._last_edit.get(mid, (0.0, ""))
+        if not finalize:
+            if not text or text == last_text or time.time() - last_at < STREAM_EDIT_SECONDS:
+                return SendResult(success=True, message_id=mid)  # skip this frame; a later one carries it
+        args: Dict[str, Any] = {"message_id": mid, "content": text or last_text}
+        if finalize:
+            args["streaming_done"] = True
+        else:
+            args["streaming"] = True
+        if not args["content"]:
+            return SendResult(success=True, message_id=mid)
+        try:
+            await self._client.call("edit_message", args)
+            if finalize:
+                target = self._target(chat_id)
+                self._typing_quiet_until[target] = time.time() + 20
+                await self.stop_typing(target)
+            self._last_edit[mid] = (time.time(), args["content"])
+            if len(self._last_edit) > 200:
+                self._last_edit = dict(list(self._last_edit.items())[-100:])
+            return SendResult(success=True, message_id=mid)
+        except BcbError as e:
+            if "streaming" in str(e).lower() and ("unrecognized" in str(e).lower() or "unknown" in str(e).lower()):
+                # An older BlueChatBox server without streaming flags: plain edit.
+                args.pop("streaming", None)
+                args.pop("streaming_done", None)
+                try:
+                    await self._client.call("edit_message", args)
+                    self._last_edit[mid] = (time.time(), args["content"])
+                    return SendResult(success=True, message_id=mid)
+                except Exception as e2:
+                    return SendResult(success=False, error=str(e2))
+            return SendResult(success=False, error=str(e))
+        except Exception as e:
+            return SendResult(success=False, error=str(e))
+
+    def format_tool_event(self, event: Any, *args, **kwargs) -> Optional[str]:
+        # A reaction speaks for itself: no "😀 bluechatbox_react..." progress bubble for it.
+        if getattr(event, "tool_name", "") == "bluechatbox_react":
+            return None
+        return super().format_tool_event(event, *args, **kwargs)
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        if not self._client or not message_id:
+            return False
+        try:
+            await self._client.call("delete_message", {"message_id": str(message_id)})
+            return True
+        except Exception:
+            return False
+
+    async def react(self, chat_id: str, emoji: str, message_id: Optional[str] = None) -> Dict[str, Any]:
+        """Add an emoji reaction to a message (default: the owner's latest), or remove it with emoji=""."""
+        if not self._client:
+            return {"success": False, "error": "BlueChatBox is not connected"}
+        chat_id = self._target(chat_id)
+        target = message_id or self._last_inbound.get(chat_id)
+        if not target:
+            return {"success": False, "error": "no message to react to yet; pass message_id"}
+        mine = getattr(self, "_my_reactions", {})
+        self._my_reactions = mine
+        try:
+            old = mine.get(target)
+            if old and old != emoji:
+                await self._client.call("react_to_message", {"message_id": target, "emoji": old, "remove": True})
+                mine.pop(target, None)
+            if emoji and emoji != old:
+                await self._client.call("react_to_message", {"message_id": target, "emoji": emoji})
+                mine[target] = emoji
+            return {"success": True, "message_id": target, "emoji": emoji or None}
+        except Exception as e:
+            return {"success": False, "error": str(e)[:200]}
 
     def _target(self, chat_id: str) -> str:
         # An Assistant agent has one chat: its owner's. Any target means that chat.
@@ -477,12 +626,13 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._client:
             return SendResult(success=False, error="BlueChatBox is not connected")
-        if not content or not content.strip():
+        content = re.sub(r"\s*\u2589\s*$", "", content or "")  # Hermes's streaming cursor
+        if not content.strip() or _REACT_PROGRESS.match(content.strip()):
             return SendResult(success=True)
         chat_id = self._target(chat_id)
         try:
             target = await self._reply_target(chat_id, reply_to)
-            mid = await self._send_text(chat_id, content, target)
+            mid = await self._send_text(chat_id, content, target, command_buttons(content))
             return SendResult(success=True, message_id=mid)
         except httpx.TransportError as e:
             return SendResult(success=False, error=str(e), retryable=True)
@@ -490,7 +640,41 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             logger.warning("[%s] send failed: %s", self.name, e)
             return SendResult(success=False, error=str(e))
 
+    async def send_clarify(
+        self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
+        metadata: Optional[Dict[str, Any]] = None, **kwargs
+    ) -> SendResult:
+        """A question with choices: listed in the text, and each choice is also a button that answers it."""
+        if not choices:
+            return await self.send(chat_id=chat_id, content=f"❓ {question}", metadata=metadata)
+        lines = [f"❓ {question}", ""]
+        lines += [f"{i}. {c}" for i, c in enumerate(choices, start=1)]
+        lines += ["", "Tap a choice, or reply with your own answer." if len(choices) <= 6
+                  else "Reply with the number, the option text, or your own answer."]
+        try:  # the gateway takes the next message as the answer
+            from tools.clarify_gateway import mark_awaiting_text
+
+            mark_awaiting_text(clarify_id)
+        except Exception:
+            pass
+        buttons = None
+        if len(choices) <= 6:
+            buttons = [
+                {"label": _cut(str(c), 40), "reply": str(c) if len(str(c)) <= 200 else str(i)}
+                for i, c in enumerate(choices, start=1)
+            ]
+        if not self._client:
+            return SendResult(success=False, error="BlueChatBox is not connected")
+        try:
+            mid = await self._send_text(self._target(chat_id), "\n".join(lines), None, buttons)
+            return SendResult(success=True, message_id=mid)
+        except Exception as e:
+            return SendResult(success=False, error=str(e))
+
     async def send_typing(self, chat_id: str, metadata=None) -> None:
+        # Once a streamed reply is finished, don't bring "typing…" back while Hermes wraps up.
+        if time.time() < self._typing_quiet_until.get(self._target(chat_id), 0):
+            return
         if self._client:
             try:
                 await self._client.call("set_typing", {"chat_id": self._target(chat_id), "typing": True}, timeout=15)
@@ -627,8 +811,70 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id=Non
         await client.aclose()
 
 
+REACT_SCHEMA = {
+    "name": "bluechatbox_react",
+    "description": (
+        "React to a message in your BlueChatBox chat with one emoji, like a tapback: 😂 for something "
+        "funny, ❤️ for warmth, 👍 to agree. Use it now and then, when a person would, never as a status "
+        "signal, and don't describe the reaction in your reply. If a reaction says it all, it can be the "
+        "whole reply. Defaults to the message you're answering. A different emoji replaces yours; an empty "
+        "string removes it. Returns success and the message id."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "emoji": {"type": "string", "description": "One emoji, e.g. \"👍\". Empty string removes your reaction."},
+            "message_id": {"type": "string", "description": "Optional BlueChatBox message id; default is the message you're answering."},
+        },
+        "required": ["emoji"],
+    },
+}
+
+
+def _react_available() -> bool:
+    return _LIVE is not None and _LIVE.is_connected
+
+
+def _react_tool(args: Dict[str, Any], **kwargs) -> str:
+    import json as _json
+
+    adapter = _LIVE
+    if adapter is None or adapter._loop is None:
+        return _json.dumps({"success": False, "error": "BlueChatBox is not connected"})
+    message_id = args.get("message_id")
+    if not message_id:
+        try:
+            from gateway.session_context import get_session_env
+
+            if get_session_env("HERMES_SESSION_PLATFORM", "") in ("", PLATFORM):
+                message_id = get_session_env("HERMES_SESSION_MESSAGE_ID", "") or None
+        except Exception:
+            message_id = None
+    owner_chat = (adapter._state or {}).get("owner_chat_id", "")
+    fut = asyncio.run_coroutine_threadsafe(adapter.react(owner_chat, str(args.get("emoji") or ""), message_id), adapter._loop)
+    try:
+        result = fut.result(timeout=30)
+    except Exception as e:
+        result = {"success": False, "error": str(e)[:200]}
+    return _json.dumps(result, ensure_ascii=False)
+
+
 def register(ctx) -> None:
     from . import cli as _cli
+
+    tool = dict(
+        name="bluechatbox_react",
+        toolset="bluechatbox",
+        schema=REACT_SCHEMA,
+        handler=_react_tool,
+        check_fn=_react_available,
+        description=REACT_SCHEMA["description"],
+        emoji="😀",
+    )
+    try:
+        ctx.register_tool(**tool, default_platforms=(PLATFORM,))
+    except TypeError:  # Hermes releases without per-platform tool defaults
+        ctx.register_tool(**tool)
 
     ctx.register_platform(
         name=PLATFORM,
