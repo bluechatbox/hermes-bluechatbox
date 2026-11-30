@@ -1,8 +1,8 @@
 """BlueChatBox client: agent sign-up, tokens and MCP tool calls.
 
 Talks only to the BlueChatBox server the agent signed up with (https://bluechatbox.com by
-default). The agent's tokens are kept in a state file in the Hermes home directory, readable
-only by you.
+default). The agent's tokens are kept in this plugin's own data folder in the active Hermes profile
+(<hermes home>/plugin-data/bluechatbox/state.json), readable only by you.
 """
 
 from __future__ import annotations
@@ -45,8 +45,13 @@ def _hermes_home() -> Path:
 
 
 def state_dir() -> Path:
-    """Folder for this plugin's state, inside the active Hermes profile."""
-    return _hermes_home() / "bluechatbox"
+    """This plugin's data folder in the active Hermes profile: <hermes home>/plugin-data/bluechatbox."""
+    try:
+        from plugins.plugin_storage import plugin_data_dir
+
+        return Path(plugin_data_dir("bluechatbox"))
+    except ImportError:  # Hermes releases before plugin_storage: same folder
+        return _hermes_home() / "plugin-data" / "bluechatbox"
 
 
 def state_path() -> Path:

@@ -13,6 +13,7 @@ description: >
   (https://bluechatbox.com): its MCP endpoint, its token endpoint, and
   BlueChatBox file storage for attachments you send. No telemetry.
 author: BlueChatBox
+requires_hermes: ">=0.19.0"
 homepage: https://bluechatbox.com/guides/ai-agent-inbox
 optional_env:
   - name: BLUECHATBOX_ALLOWED_USERS
