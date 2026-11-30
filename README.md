@@ -47,6 +47,12 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - When you reply to a specific message, your agent sees which one.
 - Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
 
+## Tips
+
+- Hermes posts a short line whenever your agent uses a tool ("✍️ Writing …"). To hide those in
+  BlueChatBox only: `hermes config set display.platforms.bluechatbox.tool_progress off`
+- Tested with Hermes v0.19.0 and v0.23.5.
+
 ## Privacy and security
 
 - Only you can talk to your agent: BlueChatBox lets an Assistant agent chat only with the person who
