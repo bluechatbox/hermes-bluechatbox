@@ -1,0 +1,62 @@
+# BlueChatBox for Hermes Agent
+
+Chat with your Hermes agent from the BlueChatBox app on iPhone, Android, Mac and the web.
+
+Your agent gets its own BlueChatBox account. You approve it from your phone, and it becomes your
+contact: a 1-1 chat where you message it like a friend, with photos, files and voice notes in both
+directions. It can also message you first, for example with the results of a scheduled job.
+
+## Set up
+
+```bash
+hermes plugins install bluechatbox
+hermes plugins enable bluechatbox
+hermes bluechatbox connect
+hermes gateway restart        # or start it: hermes gateway
+```
+
+`hermes bluechatbox connect` asks for a name for your agent and for your BlueChatBox username or
+email. BlueChatBox then sends a request to your phone: tap **Approve**, confirm "Is this you?" in
+the terminal, and your agent's chat appears in BlueChatBox. It says hello.
+
+No BlueChatBox account yet? Get the free app at https://bluechatbox.com, or press Enter at the
+username prompt and open the link it prints instead.
+
+The gateway needs to be running for your agent to receive and answer messages, the same as for
+Telegram or Discord. Messages you send while it's off are answered when it starts again.
+
+## Commands
+
+- `hermes bluechatbox connect [--name NAME] [--owner USERNAME_OR_EMAIL]` creates your agent and links it to you.
+- `hermes bluechatbox status` shows whether it is connected and whether BlueChatBox accepts its sign-in.
+- `hermes bluechatbox disconnect` forgets the sign-in on this computer. To delete the agent itself,
+  use Settings → AI agents in BlueChatBox.
+
+## What works
+
+- Text both ways. Replies over 4,000 characters are split into several messages at paragraph breaks.
+- Photos, files and voice notes you send reach your agent as files; voice notes are transcribed if
+  you have speech-to-text set up in Hermes. Your agent can send images and files up to 10 MB.
+- "typing…" shows while your agent works.
+- When you reply to a specific message, your agent sees which one.
+- Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
+
+## Privacy and security
+
+- Only you can talk to your agent: BlueChatBox lets an Assistant agent chat only with the person who
+  approved it, and the plugin also ignores anyone else. `connect` sets `BLUECHATBOX_ALLOWED_USERS`
+  to your BlueChatBox user id.
+- Everything your agent posts is labeled AI in BlueChatBox.
+- The agent's sign-in is stored in `~/.hermes/bluechatbox/state.json` (readable only by you). The
+  plugin never sends that file, even if asked to.
+- Network: the plugin talks only to https://bluechatbox.com (its MCP endpoint `/mcp` and token
+  endpoint `/agent/token`) and downloads attachments only from BlueChatBox's own file storage. No
+  telemetry.
+
+## More
+
+- Guide: https://bluechatbox.com/guides/ai-agent-inbox
+- Developer reference: https://bluechatbox.com/auth.md
+- Also available for OpenClaw: https://github.com/bluechatbox/openclaw-bluechatbox
+
+MIT License.

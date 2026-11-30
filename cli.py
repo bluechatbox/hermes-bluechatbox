@@ -1,0 +1,188 @@
+"""``hermes bluechatbox`` commands: connect, status, disconnect."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+import time
+
+from .client import (
+    DEFAULT_BASE,
+    BcbClient,
+    BcbError,
+    clear_state,
+    is_connected_state,
+    load_state,
+    save_state,
+    sign_up,
+    state_path,
+)
+
+WAIT_MINUTES = 15
+
+
+def register_cli(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="bluechatbox_cmd")
+    c = sub.add_parser("connect", help="Give this agent a BlueChatBox account and link it to you")
+    c.add_argument("--name", default=None, help="The agent's name in BlueChatBox (default: Hermes)")
+    c.add_argument("--owner", default=None, help="Your BlueChatBox username or account email")
+    c.add_argument("--base-url", default=None, help=argparse.SUPPRESS)
+    c.add_argument("--force", action="store_true", help="Replace an existing connection")
+    sub.add_parser("status", help="Show the BlueChatBox connection")
+    sub.add_parser("disconnect", help="Forget this agent's BlueChatBox sign-in on this computer")
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    cmd = getattr(args, "bluechatbox_cmd", None) or "status"
+    try:
+        if cmd == "connect":
+            return asyncio.run(_connect(args))
+        if cmd == "disconnect":
+            return _disconnect()
+        return asyncio.run(_status())
+    except KeyboardInterrupt:
+        print("\nStopped. Run `hermes bluechatbox connect` again to continue.")
+        return 130
+    except BcbError as e:
+        print(f"Error: {e}")
+        return 1
+
+
+def _ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def _configure_hermes(state: dict) -> None:
+    """Let the owner (and only the owner) talk to the agent, and make the owner chat the home channel."""
+    try:
+        from hermes_cli.config import save_env_value
+
+        save_env_value("BLUECHATBOX_ALLOWED_USERS", state["owner_user_id"])
+        save_env_value("BLUECHATBOX_HOME_CHANNEL", state["owner_chat_id"])
+    except Exception as e:  # managed installs can't write .env
+        print(f"Note: couldn't update ~/.hermes/.env ({e}). Set BLUECHATBOX_ALLOWED_USERS={state['owner_user_id']} yourself.")
+
+
+async def _connect(args: argparse.Namespace) -> int:
+    state = load_state()
+    if is_connected_state(state) and not args.force:
+        print(f"Already connected as {state.get('agent_name')} (owner: {state.get('owner_name') or state.get('owner_user_id')}).")
+        print("To start over with a new agent account: hermes bluechatbox connect --force")
+        return 0
+
+    resuming = bool(state and state.get("refresh_token") and not state.get("owner_chat_id") and not args.force)
+    if not resuming:
+        base = (args.base_url or DEFAULT_BASE).rstrip("/")
+        name = args.name or _ask("Name for your agent in BlueChatBox [Hermes]: ") or "Hermes"
+        owner = args.owner
+        if owner is None:
+            print("To approve your agent from a notification on your phone, enter your BlueChatBox username or email.")
+            owner = _ask("Your BlueChatBox username or email (Enter to use a link instead): ")
+        r = await sign_up(base, name, owner or None)
+        creds = r.get("credentials") or {}
+        claim = r.get("claim") or {}
+        state = {
+            "base_url": base,
+            "agent_id": r.get("agent_id"),
+            "agent_name": r.get("name") or name,
+            "access_token": creds.get("access_token"),
+            "refresh_token": creds.get("refresh_token"),
+            "access_expires_at": time.time() + int(creds.get("expires_in") or 3600),
+            "claim_code": claim.get("code"),
+            "claim_uri": claim.get("claim_uri"),
+            "owner_requested": bool(owner),
+        }
+        save_state(state)
+        print()
+        print(f"Created {state['agent_name']} (AI) on BlueChatBox.")
+    else:
+        print(f"Continuing to connect {state.get('agent_name')}.")
+
+    if state.get("owner_requested"):
+        print("Open BlueChatBox on your phone and tap Approve on the request.")
+        print(f"Or enter link code {state.get('claim_code')} in BlueChatBox Settings > AI agents.")
+    else:
+        print(f"Open this link, sign in to BlueChatBox and approve your agent:\n  {state.get('claim_uri')}")
+        print(f"Or enter link code {state.get('claim_code')} in BlueChatBox Settings > AI agents.")
+    print("Waiting for your approval... (Ctrl+C to stop; run this command again to continue)")
+
+    client = BcbClient(state)
+    try:
+        deadline = time.time() + WAIT_MINUTES * 60
+        who = {}
+        while time.time() < deadline:
+            who = await client.call("whoami") or {}
+            if who.get("claimed") and (who.get("owner") or {}).get("user_id"):
+                break
+            await asyncio.sleep(3)
+        else:
+            print(f"No approval after {WAIT_MINUTES} minutes. Run `hermes bluechatbox connect` again to keep waiting.")
+            return 1
+        owner = who.get("owner") or {}
+        owner_name = owner.get("name") or owner.get("display_name") or owner.get("username") or "someone"
+        if _ask(f"\nApproved by {owner_name}. Is this you? [y/N] ").lower() not in ("y", "yes"):
+            print("Not connected. Remove the agent in BlueChatBox Settings > AI agents, then run "
+                  "`hermes bluechatbox connect --force`.")
+            return 1
+        dm = await client.call("open_owner_dm") or {}
+        state["owner_user_id"] = owner.get("user_id")
+        state["owner_name"] = owner_name
+        state["owner_chat_id"] = dm.get("chat_id")
+        for k in ("claim_code", "claim_uri", "owner_requested"):
+            state.pop(k, None)
+        save_state(state)
+        try:
+            await client.call("send_message", {
+                "chat_id": state["owner_chat_id"],
+                "content": "Hi! I'm your Hermes agent, now connected to BlueChatBox. Say hello.",
+            })
+        except BcbError:
+            pass
+    finally:
+        await client.aclose()
+
+    _configure_hermes(state)
+    print()
+    print(f"Connected. {state['agent_name']} is now your contact in BlueChatBox.")
+    print("Next:")
+    print("  hermes plugins enable bluechatbox   (if you haven't yet)")
+    print("  hermes gateway restart              (or start it: hermes gateway)")
+    print("Then say hi to your agent in BlueChatBox.")
+    return 0
+
+
+async def _status() -> int:
+    s = load_state()
+    if not s:
+        print("Not connected. Run: hermes bluechatbox connect")
+        return 1
+    if not is_connected_state(s):
+        print(f"Waiting for approval of {s.get('agent_name')}. Run `hermes bluechatbox connect` to continue.")
+        return 1
+    client = BcbClient(s)
+    try:
+        who = await client.call("whoami") or {}
+        ok = bool(who.get("claimed"))
+    except BcbError as e:
+        print(f"Connected as {s.get('agent_name')}, but BlueChatBox didn't answer: {e}")
+        return 1
+    finally:
+        await client.aclose()
+    print(f"Connected as {s.get('agent_name')} (AI). Owner: {s.get('owner_name') or s.get('owner_user_id')}.")
+    print(f"Account active: {'yes' if ok else 'no'}. State: {state_path()}")
+    return 0 if ok else 1
+
+
+def _disconnect() -> int:
+    s = load_state()
+    if not s:
+        print("Not connected.")
+        return 0
+    clear_state()
+    print(f"Forgot {s.get('agent_name')}'s BlueChatBox sign-in on this computer.")
+    print("To remove the agent from your account too, open BlueChatBox Settings > AI agents.")
+    return 0

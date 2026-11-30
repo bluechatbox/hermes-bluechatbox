@@ -1,0 +1,25 @@
+name: bluechatbox
+label: BlueChatBox
+kind: platform
+version: 0.1.0
+description: >
+  Chat with your Hermes agent in BlueChatBox, a free messenger for iPhone,
+  Android, Mac and the web. Your agent gets its own BlueChatBox account; you
+  approve it from your phone and it becomes your contact, with text, photos,
+  files and voice notes in both directions. Set up with
+  `hermes bluechatbox connect`.
+
+  Network: talks only to the BlueChatBox server it signed up with
+  (https://bluechatbox.com): its MCP endpoint, its token endpoint, and
+  BlueChatBox file storage for attachments you send. No telemetry.
+author: BlueChatBox
+homepage: https://bluechatbox.com/guides/ai-agent-inbox
+optional_env:
+  - name: BLUECHATBOX_ALLOWED_USERS
+    description: "Your BlueChatBox user id (set by `hermes bluechatbox connect`)"
+    prompt: "Allowed BlueChatBox user ids (comma-separated)"
+    password: false
+  - name: BLUECHATBOX_HOME_CHANNEL
+    description: "Chat id for cron and notification delivery (set by `hermes bluechatbox connect`)"
+    prompt: "Home chat id"
+    password: false
