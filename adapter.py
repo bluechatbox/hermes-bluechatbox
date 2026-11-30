@@ -210,6 +210,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._last_edit: Dict[str, Tuple[float, str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._typing_quiet_until: Dict[str, float] = {}
+        self._typing_lock = asyncio.Lock()  # typing on/off calls go out one at a time, in order
         self._dl = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=15.0), follow_redirects=False)
 
     # -- lifecycle ----------------------------------------------------------
@@ -413,7 +414,6 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             reply_to_text=reply_text,
             reply_to_author_name=reply_author,
             reply_to_is_own_message=reply_is_own,
-            metadata={"bluechatbox_seq": seq},
             timestamp=ts,
         )
         await self.handle_message(event)
@@ -547,6 +547,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         args: Dict[str, Any] = {"message_id": mid, "content": text or last_text}
         if finalize:
             args["streaming_done"] = True
+            # From now on no new "typing…" goes out for this chat (see send_typing).
+            self._typing_quiet_until[self._target(chat_id)] = time.time() + 20
         else:
             args["streaming"] = True
         if not args["content"]:
@@ -554,9 +556,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         try:
             await self._client.call("edit_message", args)
             if finalize:
-                target = self._target(chat_id)
-                self._typing_quiet_until[target] = time.time() + 20
-                await self.stop_typing(target)
+                # Waits for any "typing…" call already on its way, so the clear is always the last word.
+                await self.stop_typing(self._target(chat_id))
             self._last_edit[mid] = (time.time(), args["content"])
             if len(self._last_edit) > 200:
                 self._last_edit = dict(list(self._last_edit.items())[-100:])
@@ -673,16 +674,21 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         # Once a streamed reply is finished, don't bring "typing…" back while Hermes wraps up.
-        if time.time() < self._typing_quiet_until.get(self._target(chat_id), 0):
+        target = self._target(chat_id)
+        if not self._client or time.time() < self._typing_quiet_until.get(target, 0):
             return
-        if self._client:
+        async with self._typing_lock:
+            if time.time() < self._typing_quiet_until.get(target, 0):
+                return
             try:
-                await self._client.call("set_typing", {"chat_id": self._target(chat_id), "typing": True}, timeout=15)
+                await self._client.call("set_typing", {"chat_id": target, "typing": True}, timeout=15)
             except Exception:
                 pass
 
     async def stop_typing(self, chat_id: str) -> None:
-        if self._client:
+        if not self._client:
+            return
+        async with self._typing_lock:
             try:
                 await self._client.call("set_typing", {"chat_id": self._target(chat_id), "typing": False}, timeout=15)
             except Exception:
@@ -896,7 +902,9 @@ def register(ctx) -> None:
             "You are chatting with your owner in BlueChatBox, a messenger app, as their AI contact. "
             "Write like a text message: short and friendly. Formatting: *bold*, _italic_, ~strike~, `code`; "
             "for a list, start each line with \"• \". Up to 4,000 characters per message. "
-            "You can send photos and files."
+            "You can send photos and files natively: write MEDIA:/absolute/path/to/file on its own line in your "
+            "response (images show in the chat, other files as download cards; up to 10 MB each). A bare file "
+            "path is shown as text and not sent."
         ),
     )
     ctx.register_cli_command(
