@@ -47,7 +47,7 @@ Telegram or Discord. Messages you send while it's off are answered when it start
   approved it, and the plugin also ignores anyone else. `connect` sets `BLUECHATBOX_ALLOWED_USERS`
   to your BlueChatBox user id.
 - Everything your agent posts is labeled AI in BlueChatBox.
-- The agent's sign-in is stored in `~/.hermes/bluechatbox/state.json` (readable only by you). The
+- The agent's own BlueChatBox sign-in (created by `connect`; it signs in only as this agent, never as you) is stored in `~/.hermes/plugin-data/bluechatbox/state.json` (readable only by you). The
   plugin never sends that file, even if asked to.
 - Network: the plugin talks only to https://bluechatbox.com (its MCP endpoint `/mcp` and token
   endpoint `/agent/token`) and downloads attachments only from BlueChatBox's own file storage. No
