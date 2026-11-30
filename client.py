@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 DEFAULT_BASE = "https://bluechatbox.com"
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 # Send our own User-Agent: some default client signatures are refused by the BlueChatBox firewall.
 USER_AGENT = f"hermes-bluechatbox/{VERSION}"
 
@@ -65,18 +65,65 @@ def load_state() -> Optional[Dict[str, Any]]:
         return None
 
 
-def save_state(state: Dict[str, Any]) -> None:
+_TOKEN_KEYS = ("access_token", "refresh_token", "access_expires_at")
+
+
+class _FileLock:
+    """Cross-process lock, so the gateway, cron and CLI never renew the agent's sign-in at the same time."""
+
+    def __init__(self) -> None:
+        self._fd: Optional[int] = None
+
+    def __enter__(self):
+        d = state_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(d / "state.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            import fcntl
+
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except ImportError:  # Windows: in-process safety only
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            import fcntl
+
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        except ImportError:
+            pass
+        os.close(self._fd)
+
+
+def _write_state(state: Dict[str, Any]) -> None:
     d = state_dir()
     d.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(d, 0o700)
     except OSError:
         pass
-    tmp = d / "state.json.tmp"
+    tmp = d / f"state.json.{os.getpid()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(state, f, indent=1)
     os.replace(tmp, state_path())
+
+
+def _adopt_newer_tokens(state: Dict[str, Any], disk: Optional[Dict[str, Any]]) -> None:
+    """If another process renewed the sign-in since we read it, take its newer tokens."""
+    if disk and disk.get("agent_id") == state.get("agent_id") and float(disk.get("access_expires_at") or 0) > float(
+        state.get("access_expires_at") or 0
+    ):
+        for k in _TOKEN_KEYS:
+            if k in disk:
+                state[k] = disk[k]
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    with _FileLock():
+        _adopt_newer_tokens(state, load_state())
+        _write_state(state)
 
 
 def clear_state() -> bool:
@@ -151,24 +198,36 @@ class BcbClient:
         if not force and s.get("access_token") and float(s.get("access_expires_at") or 0) > time.time() + 60:
             return s["access_token"]
         async with self._refresh_lock:
-            # Another call may have refreshed while we waited.
+            # Another call may have renewed while we waited.
             if not force and s.get("access_token") and float(s.get("access_expires_at") or 0) > time.time() + 60:
+                return s["access_token"]
+            return await asyncio.get_running_loop().run_in_executor(None, self._renew_blocking, force)
+
+    def _renew_blocking(self, force: bool) -> str:
+        """Renew under the cross-process lock. Each renewal key works once, so a second process
+        renewing with the same key would sign the agent out: always start from the newest saved keys."""
+        s = self.state
+        with _FileLock():
+            stale_token = s.get("access_token")
+            _adopt_newer_tokens(s, load_state())
+            fresh = float(s.get("access_expires_at") or 0) > time.time() + 60
+            if fresh and (not force or s.get("access_token") != stale_token):
                 return s["access_token"]
             if not s.get("refresh_token"):
                 raise BcbAuthError("Not connected to BlueChatBox. Run: hermes bluechatbox connect")
-            r = await self._http.post(
-                f"{self.base}/agent/token", json={"refresh_token": s["refresh_token"]}, headers=_headers()
+            r = httpx.post(
+                f"{self.base}/agent/token", json={"refresh_token": s["refresh_token"]}, headers=_headers(), timeout=30.0
             )
             if r.status_code in (400, 401):
                 raise BcbAuthError("The BlueChatBox sign-in has expired. Run: hermes bluechatbox connect")
             if r.status_code >= 400:
                 raise BcbError(f"BlueChatBox token refresh failed ({r.status_code})")
             t = r.json()
-            # Each refresh also gives a new refresh token: save both at once.
+            # Each renewal also gives a new renewal key: save both at once.
             s["access_token"] = t["access_token"]
             s["refresh_token"] = t.get("refresh_token") or s["refresh_token"]
             s["access_expires_at"] = time.time() + int(t.get("expires_in") or 3600)
-            self._persist(s)
+            _write_state(s)
             return s["access_token"]
 
     async def call(self, name: str, args: Optional[Dict[str, Any]] = None, timeout: float = 60.0) -> Any:
