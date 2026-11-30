@@ -9,7 +9,7 @@ directions. It can also message you first, for example with the results of a sch
 ## Set up
 
 ```bash
-hermes plugins install bluechatbox
+hermes plugins install bluechatbox/hermes-bluechatbox
 hermes plugins enable bluechatbox
 hermes bluechatbox connect
 hermes gateway restart        # or start it: hermes gateway
