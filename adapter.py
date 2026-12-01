@@ -14,6 +14,7 @@ Set up with ``hermes bluechatbox connect``; see README.md.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import base64
 import logging
 import mimetypes
@@ -52,6 +53,8 @@ logger = logging.getLogger(__name__)
 # Older Hermes releases post tool progress ("😀 bluechatbox_react...") without asking the adapter;
 # a reaction speaks for itself, so that line is dropped.
 _REACT_PROGRESS = re.compile(r"^\S{1,4}\s+bluechatbox_react(\.\.\.|[:(].*)?$", re.S)
+NEGATIVE_REACTIONS = {"👎", "😠", "😡", "😕", "🙁", "☹️", "🤦", "🤦‍♂️", "🤦‍♀️"}
+_SILENT = re.compile(r"^\[?(SILENT|NO[_ ]REPLY)\]?$", re.I)  # the agent chose not to reply
 
 # The running adapter, so the bluechatbox_react tool can reach it from the agent's worker thread.
 _LIVE: Optional["BlueChatBoxAdapter"] = None
@@ -296,12 +299,18 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             try:
                 r = await self._client.call(
                     "wait_for_messages",
-                    {"after_seq_by_chat": self._cursor, "timeout_seconds": POLL_SECONDS},
+                    self._poll_args(),
                     timeout=POLL_SECONDS + 35,
                 )
                 backoff = 0
                 for m in (r or {}).get("messages") or []:
                     await self._on_message(m)
+                for x in (r or {}).get("reactions") or []:
+                    await self._on_reaction(x)
+                ra = (r or {}).get("reactions_after")
+                if isinstance(ra, int) and self._state is not None and ra != self._state.get("reactions_after"):
+                    self._state["reactions_after"] = ra
+                    self._save(self._state)
             except asyncio.CancelledError:
                 return
             except BcbAuthError as e:
@@ -316,6 +325,61 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 backoff += 1
                 logger.warning("[%s] Poll error (%s); retrying in %ds", self.name, e, delay)
                 await asyncio.sleep(delay)
+
+    def _poll_args(self) -> Dict[str, Any]:
+        args: Dict[str, Any] = {"after_seq_by_chat": self._cursor, "timeout_seconds": POLL_SECONDS, "include_reactions": True}
+        ra = (self._state or {}).get("reactions_after")
+        if isinstance(ra, int):
+            args["reactions_after"] = ra
+        return args
+
+    async def _on_reaction(self, x: Dict[str, Any]) -> None:
+        """Your owner reacted to a message: pass it to the agent as feedback it can answer or ignore."""
+        s = self._state or {}
+        cid = str(x.get("chat_id") or "")
+        user = x.get("user") or {}
+        target = str(x.get("message_id") or "")
+        emoji = str(x.get("emoji") or "")
+        # Only additions from the owner in the owner chat; a removed reaction isn't worth a turn.
+        if (x.get("action") != "added" or cid != s.get("owner_chat_id") or not target or not emoji
+                or str(user.get("user_id") or "") != s.get("owner_user_id") or user.get("is_agent")):
+            return
+        key = f"reaction:{target}:{emoji}:{x.get('created_at')}"
+        if key in self._seen:
+            return
+        self._seen[key] = time.time()
+        body, author, is_own = await self._lookup(cid, target)
+        whose = "your" if is_own else "their"
+        quoted = f': "{body}"' if body else ""
+        name = user.get("name") or s.get("owner_name") or "Your owner"
+        negative = emoji in NEGATIVE_REACTIONS
+        if negative:
+            text = (f"[Reaction] {name} reacted {emoji} to {whose} message{quoted}. They're unhappy with it: reply briefly, "
+                    f"acknowledging it and offering a fix or asking what was wrong. Don't repeat the whole message.")
+        else:
+            text = (f"[Reaction] {name} reacted {emoji} to {whose} message{quoted}. This is feedback, not a new request: "
+                    f"answer only if it clearly calls for one; otherwise reply exactly [SILENT].")
+            # Most reactions get no reply, so don't flash "typing…" while the agent decides.
+            self._typing_quiet_until[cid] = time.time() + 20
+        source = self.build_source(
+            chat_id=cid, chat_name=s.get("owner_name") or "BlueChatBox", chat_type="dm",
+            user_id=str(user.get("user_id")), user_name=name, message_id=key,
+        )
+        try:
+            ts = datetime.fromisoformat(str(x.get("created_at")).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            ts = datetime.now(tz=timezone.utc)
+        extra: Dict[str, Any] = {}
+        names = {f.name for f in dataclasses.fields(MessageEvent)}
+        if "reply_expected" in names:
+            extra["reply_expected"] = False        # a reply is optional, so [SILENT] is a valid answer
+        if "allow_gateway_control" in names:
+            extra["allow_gateway_control"] = False  # a reaction never runs commands or answers prompts
+        await self.handle_message(MessageEvent(
+            text=text, message_type=MessageType.TEXT, source=source, raw_message=x, message_id=key,
+            reply_to_message_id=target, reply_to_text=body, reply_to_author_name=author,
+            reply_to_is_own_message=is_own, timestamp=ts, **extra,
+        ))
 
     def _persist_cursor(self) -> None:
         if not self._state:
@@ -628,7 +692,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="BlueChatBox is not connected")
         content = re.sub(r"\s*\u2589\s*$", "", content or "")  # Hermes's streaming cursor
-        if not content.strip() or _REACT_PROGRESS.match(content.strip()):
+        if not content.strip() or _REACT_PROGRESS.match(content.strip()) or _SILENT.match(content.strip()):
             return SendResult(success=True)
         chat_id = self._target(chat_id)
         try:
