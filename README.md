@@ -44,6 +44,8 @@ Telegram or Discord. Messages you send while it's off are answered when it start
   `/new`), the choices appear as buttons you can tap. Typing the answer still works.
 - Streaming: with `streaming.enabled: true` in your Hermes config, replies appear as they're written
   (one message, updated every few seconds), like on Telegram or Discord.
+- Your reactions reach your agent as feedback. A 👍 (or most other emoji) is noted and usually gets
+  no reply; a 👎 (or 😠, 😕, 🤦…) gets a short reply offering a fix. Taking a reaction back is ignored.
 - When you reply to a specific message, your agent sees which one.
 - Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
 
