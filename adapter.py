@@ -56,6 +56,33 @@ _REACT_PROGRESS = re.compile(r"^\S{1,4}\s+bluechatbox_react(\.\.\.|[:(].*)?$", r
 NEGATIVE_REACTIONS = {"👎", "😠", "😡", "😕", "🙁", "☹️", "🤦", "🤦‍♂️", "🤦‍♀️"}
 _SILENT = re.compile(r"^\[?(SILENT|NO[_ ]REPLY)\]?$", re.I)  # the agent chose not to reply
 
+
+def tool_status(name: str) -> Optional[str]:
+    """What the agent is doing, shown beside the typing dots ("Searching the web…"); up to 40 characters."""
+    n = (name or "").lower()
+    if not n or re.search(r"bluechatbox|react|send_message|todo|clarify", n):
+        return None
+    rules = [
+        (r"web_?search|search_?web|^search$", "Searching the web"),
+        (r"fetch|browser|browse|navigate|web_extract|scrape|crawl", "Reading a web page"),
+        (r"image_gen|generate_image|imagine|draw", "Making an image"),
+        (r"vision|image|screenshot|ocr", "Looking at the image"),
+        (r"python|execute_code|code_exec|repl|notebook", "Running code"),
+        (r"bash|shell|exec|terminal|command|process", "Running a command"),
+        (r"edit|patch|apply", "Editing a file"),
+        (r"write|create_file", "Writing a file"),
+        (r"read|grep|glob|search_files|find|list_dir|file", "Reading files"),
+        (r"memory|recall|remember|note", "Checking its notes"),
+        (r"delegate|spawn|subagent|task", "Handing off a task"),
+        (r"text_to_speech|tts|speak", "Recording a voice note"),
+        (r"cron|calendar|schedule", "Checking the schedule"),
+        (r"skill", "Looking up a skill"),
+    ]
+    for pattern, label in rules:
+        if re.search(pattern, n):
+            return label
+    return "Working on it"
+
 # The running adapter, so the bluechatbox_react tool can reach it from the agent's worker thread.
 _LIVE: Optional["BlueChatBoxAdapter"] = None
 
@@ -199,6 +226,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     splits_long_messages = True
     # Streamed replies end with one marked edit (streaming_done), so the app stops its typing dot.
     REQUIRES_EDIT_FINALIZE = True
+    # The typing indicator can show text: Hermes feeds what the agent is doing through set_status_text().
+    supports_status_text = True
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform(PLATFORM))
@@ -213,6 +242,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._last_edit: Dict[str, Tuple[float, str]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._typing_quiet_until: Dict[str, float] = {}
+        self._status: Dict[str, Tuple[str, float]] = {}  # chat -> (activity shown with the typing dots, when)
         self._typing_lock = asyncio.Lock()  # typing on/off calls go out one at a time, in order
         self._dl = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=15.0), follow_redirects=False)
 
@@ -412,6 +442,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
         self._last_inbound[cid] = mid
         self._typing_quiet_until.pop(cid, None)
+        self._status.pop(cid, None)
         text, items = parse_attachments(str(m.get("content") or ""))
         if not text and not items:
             self._persist_cursor()
@@ -605,6 +636,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not self._client or not message_id:
             return SendResult(success=False, error="BlueChatBox is not connected")
         mid = str(message_id)
+        self._clear_status(chat_id)
         sent = self._sent_at.get(mid)
         if sent is None or time.time() - sent > EDIT_WINDOW_SECONDS:
             return SendResult(success=False, error="message can no longer be edited")
@@ -651,9 +683,65 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
     def format_tool_event(self, event: Any, *args, **kwargs) -> Optional[str]:
         # A reaction speaks for itself: no "😀 bluechatbox_react..." progress bubble for it.
-        if getattr(event, "tool_name", "") == "bluechatbox_react":
+        name = str(getattr(event, "tool_name", "") or "")
+        if name == "bluechatbox_react":
+            return None
+        # Instead of a progress message per tool, BlueChatBox shows the activity beside the typing
+        # dots ("Searching the web…"). Verbose mode keeps Hermes's detailed progress lines.
+        mode = kwargs.get("mode", "all")
+        if name and mode != "verbose":
+            status = tool_status(name)
+            chat = (self._state or {}).get("owner_chat_id")
+            if status and chat:
+                self._status[chat] = (status, time.time())
+                self._typing_quiet_until.pop(chat, None)
+                self._schedule(self.send_typing(chat))
             return None
         return super().format_tool_event(event, *args, **kwargs)
+
+    def _schedule(self, coro: Any) -> None:
+        loop = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is not None and running is loop:
+            loop.create_task(coro)
+        elif loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        else:
+            coro.close()
+
+    def set_status_text(self, chat_id: str, text: Optional[str]) -> None:
+        """Hermes reports what the agent is doing ("is searching the web for …"); show it now, beside the
+        typing dots, rather than waiting for the next typing refresh. May be called from a worker thread."""
+        try:
+            super().set_status_text(chat_id, text)
+        except Exception:
+            pass
+        target = self._target(chat_id)
+        if text:
+            self._typing_quiet_until.pop(target, None)
+        self._schedule(self.send_typing(target))
+
+    def _status_for(self, target: str) -> Optional[str]:
+        raw = None
+        try:
+            raw = (getattr(self, "_status_text", {}) or {}).get(str(target))
+        except Exception:
+            raw = None
+        if raw:
+            text = re.sub(r"^is\s+", "", str(raw).strip())
+            text = text[:1].upper() + text[1:]
+            text = text.rstrip(". …")
+            return text if len(text) <= 40 else text[:39].rstrip() + "…"
+        st = self._status.get(target)
+        if st and time.time() - st[1] < 120:
+            return st[0]
+        return None
+
+    def _clear_status(self, chat_id: str) -> None:
+        self._status.pop(self._target(chat_id), None)
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         if not self._client or not message_id:
@@ -703,6 +791,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not content.strip() or _REACT_PROGRESS.match(content.strip()) or _SILENT.match(content.strip()):
             return SendResult(success=True)
         chat_id = self._target(chat_id)
+        self._clear_status(chat_id)
         try:
             target = await self._reply_target(chat_id, reply_to)
             # Hermes marks the first frame of a streamed reply with expect_edits (v0.23+).
@@ -754,8 +843,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         async with self._typing_lock:
             if time.time() < self._typing_quiet_until.get(target, 0):
                 return
+            args: Dict[str, Any] = {"chat_id": target, "typing": True}
+            status = self._status_for(target)
+            if status:
+                args["status"] = status
             try:
-                await self._client.call("set_typing", {"chat_id": target, "typing": True}, timeout=15)
+                await self._client.call("set_typing", args, timeout=15)
             except Exception:
                 pass
 
@@ -956,7 +1049,7 @@ def register(ctx) -> None:
     except TypeError:  # Hermes releases without per-platform tool defaults
         ctx.register_tool(**tool)
 
-    ctx.register_platform(
+    platform = dict(
         name=PLATFORM,
         label="BlueChatBox",
         adapter_factory=lambda cfg: BlueChatBoxAdapter(cfg),
@@ -981,6 +1074,12 @@ def register(ctx) -> None:
             "path is shown as text and not sent."
         ),
     )
+    try:
+        # BlueChatBox shows what the agent is doing beside the typing dots, so by default no
+        # progress message per tool (users can still turn tool_progress back on).
+        ctx.register_platform(**platform, display_tier="high", display_overrides={"tool_progress": "off"})
+    except TypeError:  # Hermes releases without plugin display defaults
+        ctx.register_platform(**platform)
     ctx.register_cli_command(
         name="bluechatbox",
         help="Connect Hermes to BlueChatBox (chat with your agent from your phone)",

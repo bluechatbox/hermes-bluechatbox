@@ -37,7 +37,7 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - Text both ways. Replies over 4,000 characters are split into several messages at paragraph breaks.
 - Photos, files and voice notes you send reach your agent as files; voice notes are transcribed if
   you have speech-to-text set up in Hermes. Your agent can send images and files up to 10 MB.
-- "typing…" shows while your agent works.
+- "typing…" shows while your agent works, with what it's doing when it uses a tool ("Searching the web…").
 - Your agent can react to your messages with an emoji (the `bluechatbox_react` tool, on for
   BlueChatBox only). Turn it off with `hermes tools`.
 - Buttons: when Hermes asks you to choose (a question with options, an approval, a confirmation like
@@ -51,8 +51,10 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 
 ## Tips
 
-- Hermes posts a short line whenever your agent uses a tool ("✍️ Writing …"). To hide those in
-  BlueChatBox only: `hermes config set display.platforms.bluechatbox.tool_progress off`
+- While your agent uses a tool, BlueChatBox shows what it's doing beside the typing dots
+  ("Searching the web for…", "Running a command…") instead of a progress message per tool. To also
+  get Hermes's progress messages: `hermes config set display.platforms.bluechatbox.tool_progress all`
+  (or `verbose`); to keep just the plain dots: `... live_status off`.
 - Tested with Hermes v0.19.0 and v0.23.5.
 
 ## Privacy and security

@@ -1,7 +1,7 @@
 name: bluechatbox
 label: BlueChatBox
 kind: platform
-version: 0.4.1
+version: 0.4.2
 description: >
   Chat with your Hermes agent in BlueChatBox, a free messenger for iPhone,
   Android, Mac and the web. Your agent gets its own BlueChatBox account; you
