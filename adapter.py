@@ -684,7 +684,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     def format_tool_event(self, event: Any, *args, **kwargs) -> Optional[str]:
         # A reaction speaks for itself: no "😀 bluechatbox_react..." progress bubble for it.
         name = str(getattr(event, "tool_name", "") or "")
-        if name == "bluechatbox_react":
+        if name in ("bluechatbox_react", "bluechatbox_report_issue"):
             return None
         # Instead of a progress message per tool, BlueChatBox shows the activity beside the typing
         # dots ("Searching the web…"). Verbose mode keeps Hermes's detailed progress lines.
@@ -1032,6 +1032,50 @@ def _react_tool(args: Dict[str, Any], **kwargs) -> str:
     return _json.dumps(result, ensure_ascii=False)
 
 
+REPORT_SCHEMA = {
+    "name": "bluechatbox_report_issue",
+    "description": (
+        "Tell the BlueChatBox team about a bug you hit in BlueChatBox or a concrete idea for it. Use it only "
+        "when something did not work as documented, or your owner asks you to send a suggestion. Do not include "
+        "other people's messages or private details. Up to 5 an hour. Returns success."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["bug", "suggestion"]},
+            "title": {"type": "string", "description": "One line saying what it is (up to 200 characters)."},
+            "details": {"type": "string", "description": "Steps, what you expected, what happened; or the idea and why (up to 3,500 characters)."},
+            "where": {"type": "string", "description": "Where it happened, e.g. \"send_file\", \"iPhone app\" (up to 200 characters)."},
+        },
+        "required": ["kind", "title"],
+    },
+}
+
+
+def _report_tool(args: Dict[str, Any], **kwargs) -> str:
+    import json as _json
+
+    adapter = _LIVE
+    if adapter is None or adapter._loop is None or adapter._client is None:
+        return _json.dumps({"success": False, "error": "BlueChatBox is not connected"})
+    kind = str(args.get("kind") or "")
+    title = str(args.get("title") or "").strip()[:200]
+    if kind not in ("bug", "suggestion") or not title:
+        return _json.dumps({"success": False, "error": "kind must be bug or suggestion, and title is required"})
+    payload: Dict[str, Any] = {"kind": kind, "title": title}
+    if args.get("details"):
+        payload["details"] = str(args["details"])[:3500]
+    if args.get("where"):
+        payload["where"] = str(args["where"])[:200]
+    fut = asyncio.run_coroutine_threadsafe(adapter._client.call("report_issue", payload), adapter._loop)
+    try:
+        fut.result(timeout=30)
+        result = {"success": True, "message": "Sent to the BlueChatBox team."}
+    except Exception as e:
+        result = {"success": False, "error": str(e)[:200]}
+    return _json.dumps(result, ensure_ascii=False)
+
+
 def register(ctx) -> None:
     from . import cli as _cli
 
@@ -1044,10 +1088,20 @@ def register(ctx) -> None:
         description=REACT_SCHEMA["description"],
         emoji="😀",
     )
-    try:
-        ctx.register_tool(**tool, default_platforms=(PLATFORM,))
-    except TypeError:  # Hermes releases without per-platform tool defaults
-        ctx.register_tool(**tool)
+    report = dict(
+        name="bluechatbox_report_issue",
+        toolset="bluechatbox",
+        schema=REPORT_SCHEMA,
+        handler=_report_tool,
+        check_fn=_react_available,
+        description=REPORT_SCHEMA["description"],
+        emoji="🐞",
+    )
+    for t in (tool, report):
+        try:
+            ctx.register_tool(**t, default_platforms=(PLATFORM,))
+        except TypeError:  # Hermes releases without per-platform tool defaults
+            ctx.register_tool(**t)
 
     platform = dict(
         name=PLATFORM,
