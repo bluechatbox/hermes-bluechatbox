@@ -557,9 +557,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         return None
 
     async def _send_one(
-        self, chat_id: str, content: str, reply_to: Optional[str], buttons: Optional[List[Dict[str, str]]] = None
+        self, chat_id: str, content: str, reply_to: Optional[str], buttons: Optional[List[Dict[str, str]]] = None,
+        streaming: bool = False,
     ) -> Any:
         args: Dict[str, Any] = {"chat_id": chat_id, "content": content}
+        if streaming:
+            args["streaming"] = True  # more edits follow: BlueChatBox holds the notification until streaming_done
         if reply_to:
             args["reply_to"] = reply_to
         if buttons:
@@ -573,16 +576,21 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             if buttons and "button" in str(e).lower():  # a server without buttons: the text still lists the choices
                 args.pop("buttons", None)
                 return await self._client.call("send_message", args)
+            if streaming and "streaming" in str(e).lower():  # an older server
+                args.pop("streaming", None)
+                return await self._client.call("send_message", args)
             raise
 
     async def _send_text(
-        self, chat_id: str, content: str, reply_to: Optional[str] = None, buttons: Optional[List[Dict[str, str]]] = None
+        self, chat_id: str, content: str, reply_to: Optional[str] = None, buttons: Optional[List[Dict[str, str]]] = None,
+        streaming: bool = False,
     ) -> Optional[str]:
         last = None
         parts = split_text(bcb_bullets(content))
         for i, part in enumerate(parts):
             last = await self._send_one(
-                chat_id, part, reply_to if i == 0 else None, buttons if i == len(parts) - 1 else None
+                chat_id, part, reply_to if i == 0 else None, buttons if i == len(parts) - 1 else None,
+                streaming=streaming and len(parts) == 1,
             )
         mid = _message_id(last)
         if mid:
@@ -697,7 +705,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         chat_id = self._target(chat_id)
         try:
             target = await self._reply_target(chat_id, reply_to)
-            mid = await self._send_text(chat_id, content, target, command_buttons(content))
+            # Hermes marks the first frame of a streamed reply with expect_edits (v0.23+).
+            streaming = bool((metadata or {}).get("expect_edits"))
+            mid = await self._send_text(chat_id, content, target, command_buttons(content), streaming=streaming)
             return SendResult(success=True, message_id=mid)
         except httpx.TransportError as e:
             return SendResult(success=False, error=str(e), retryable=True)
