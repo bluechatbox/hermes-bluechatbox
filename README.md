@@ -40,6 +40,8 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - "typing…" shows while your agent works, with what it's doing when it uses a tool ("Searching the web…").
 - Your agent can react to your messages with an emoji (the `bluechatbox_react` tool, on for
   BlueChatBox only). Turn it off with `hermes tools`.
+- Your agent can send a bug report or a suggestion to the BlueChatBox team (the
+  `bluechatbox_report_issue` tool): just ask it to, e.g. "tell BlueChatBox that…". Up to 5 an hour.
 - Buttons: when Hermes asks you to choose (a question with options, an approval, a confirmation like
   `/new`), the choices appear as buttons you can tap. Typing the answer still works.
 - Streaming: with `streaming.enabled: true` in your Hermes config, replies appear as they're written
