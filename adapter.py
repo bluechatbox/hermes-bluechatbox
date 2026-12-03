@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import base64
+import json
 import logging
 import mimetypes
 import os
@@ -47,6 +48,7 @@ from .client import (
     save_state,
     state_dir,
 )
+from . import sidechats
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +247,14 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._status: Dict[str, Tuple[str, float]] = {}  # chat -> (activity shown with the typing dots, when)
         self._typing_lock = asyncio.Lock()  # typing on/off calls go out one at a time, in order
         self._dl = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=15.0), follow_redirects=False)
+        # Side chats: more 1-1 chats with the owner, each its own Hermes session (whoami.features.side_chats).
+        self._side_on = False
+        self._new_chats_mode = "off"
+        self._chats: Dict[str, Dict[str, Any]] = {}
+        self._side_task: Optional[asyncio.Task] = None
+        self._jobs_sig: Optional[str] = None
+        self._jobs_sent_at = 0.0
+        self._jobs_force = True
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -273,6 +283,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             logger.warning("[%s] Owner changed on BlueChatBox; using %s", self.name, owner["user_id"])
             state["owner_user_id"] = owner["user_id"]
             self._save(state)
+        self._side_on = bool(((who or {}).get("features") or {}).get("side_chats"))
+        if self._side_on:
+            await self._refresh_chats()
         self._cursor = {k: int(v) for k, v in (state.get("cursor") or {}).items()}
         if not self._cursor:
             await self._prime_cursor()
@@ -281,6 +294,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         global _LIVE
         _LIVE = self
         self._poll_task = asyncio.create_task(self._poll_loop())
+        self._side_task = asyncio.create_task(self._side_loop())
         self._mark_connected()
         logger.info("[%s] Connected as %s", self.name, state.get("agent_name") or "agent")
         return True
@@ -291,6 +305,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             _LIVE = None
         self._running = False
         self._mark_disconnected()
+        if self._side_task:
+            self._side_task.cancel()
+            self._side_task = None
         if self._poll_task:
             self._poll_task.cancel()
             try:
@@ -341,6 +358,15 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 if isinstance(ra, int) and self._state is not None and ra != self._state.get("reactions_after"):
                     self._state["reactions_after"] = ra
                     self._save(self._state)
+                for ev in (r or {}).get("chat_events") or []:
+                    try:
+                        await self._on_chat_event(ev)
+                    except Exception as e:
+                        logger.warning("[%s] chat event %s failed: %s", self.name, ev.get("type"), e)
+                ce = (r or {}).get("chat_events_after")
+                if isinstance(ce, int) and self._state is not None and ce != self._state.get("chat_events_after"):
+                    self._state["chat_events_after"] = ce
+                    self._save(self._state)
             except asyncio.CancelledError:
                 return
             except BcbAuthError as e:
@@ -361,6 +387,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         ra = (self._state or {}).get("reactions_after")
         if isinstance(ra, int):
             args["reactions_after"] = ra
+        if self._side_on:
+            args["include_chat_events"] = True
+            ce = (self._state or {}).get("chat_events_after")
+            if isinstance(ce, int):
+                args["chat_events_after"] = ce
         return args
 
     async def _on_reaction(self, x: Dict[str, Any]) -> None:
@@ -370,8 +401,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         user = x.get("user") or {}
         target = str(x.get("message_id") or "")
         emoji = str(x.get("emoji") or "")
-        # Only additions from the owner in the owner chat; a removed reaction isn't worth a turn.
-        if (x.get("action") != "added" or cid != s.get("owner_chat_id") or not target or not emoji
+        # Only additions from the owner in the owner's chats; a removed reaction isn't worth a turn.
+        if (x.get("action") != "added" or not self._is_owner_chat(cid) or not target or not emoji
                 or str(user.get("user_id") or "") != s.get("owner_user_id") or user.get("is_agent")):
             return
         key = f"reaction:{target}:{emoji}:{x.get('created_at')}"
@@ -392,7 +423,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             # Most reactions get no reply, so don't flash "typing…" while the agent decides.
             self._typing_quiet_until[cid] = time.time() + 20
         source = self.build_source(
-            chat_id=cid, chat_name=s.get("owner_name") or "BlueChatBox", chat_type="dm",
+            chat_id=cid, chat_name=self._chat_name(cid), chat_type="dm",
             user_id=str(user.get("user_id")), user_name=name, message_id=key,
         )
         try:
@@ -435,15 +466,24 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
         sender = m.get("sender") or {}
         sid = str(sender.get("user_id") or "")
-        # An Assistant agent only hears from its owner, in the owner chat. Anything else is ignored.
-        if cid != s.get("owner_chat_id") or not sid or sid != s.get("owner_user_id") or sender.get("is_agent"):
+        if m.get("side_chat") and self._side_on and cid not in self._chats:
+            await self._refresh_chats()  # a chat started since the last look
+        # An Assistant agent only hears from its owner, in the owner's chats. Anything else is ignored.
+        if not self._is_owner_chat(cid) or not sid or sid != s.get("owner_user_id") or sender.get("is_agent"):
             self._persist_cursor()
             return
 
         self._last_inbound[cid] = mid
         self._typing_quiet_until.pop(cid, None)
         self._status.pop(cid, None)
+        # The owner answered a "start a new chat?" question with a button.
+        note = None
+        ab = str(m.get("answered_button") or "")
+        if ab and ab in self._side()["asks"]:
+            note = await self._answer_ask(cid, m, ab)
         text, items = parse_attachments(str(m.get("content") or ""))
+        if note:
+            text = note
         if not text and not items:
             self._persist_cursor()
             return
@@ -468,6 +508,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not text and not media_urls:
             self._persist_cursor()
             return
+        first_text = text
+        context = self._take_context(cid)
+        if context:
+            text = f"{context}\n\n{text}" if text else context
+        wants_title = self._needs_title(cid)
 
         if "audio" in kinds:
             mtype = MessageType.VOICE
@@ -487,7 +532,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
         source = self.build_source(
             chat_id=cid,
-            chat_name=s.get("owner_name") or "BlueChatBox",
+            chat_name=self._chat_name(cid),
             chat_type="dm",
             user_id=sid,
             user_name=sender.get("name") or s.get("owner_name"),
@@ -512,6 +557,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             timestamp=ts,
         )
         await self.handle_message(event)
+        if wants_title:
+            asyncio.create_task(self._auto_title(cid, first_text))
         # Hermes keeps its own record of interrupted turns and resumes them after a restart, so the
         # read position moves past a message as soon as Hermes has it.
         self._persist_cursor()
@@ -684,14 +731,14 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     def format_tool_event(self, event: Any, *args, **kwargs) -> Optional[str]:
         # A reaction speaks for itself: no "😀 bluechatbox_react..." progress bubble for it.
         name = str(getattr(event, "tool_name", "") or "")
-        if name in ("bluechatbox_react", "bluechatbox_report_issue"):
+        if name in ("bluechatbox_react", "bluechatbox_report_issue", "bluechatbox_new_chat"):
             return None
         # Instead of a progress message per tool, BlueChatBox shows the activity beside the typing
         # dots ("Searching the web…"). Verbose mode keeps Hermes's detailed progress lines.
         mode = kwargs.get("mode", "all")
         if name and mode != "verbose":
             status = tool_status(name)
-            chat = (self._state or {}).get("owner_chat_id")
+            chat = self._session_chat()
             if status and chat:
                 self._status[chat] = (status, time.time())
                 self._typing_quiet_until.pop(chat, None)
@@ -775,8 +822,309 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             return {"success": False, "error": str(e)[:200]}
 
     def _target(self, chat_id: str) -> str:
-        # An Assistant agent has one chat: its owner's. Any target means that chat.
+        """Where a send goes: the owner's chat it names (the main chat or a side chat); any other
+        target means the main chat."""
+        cid = str(chat_id or "")
+        if cid and self._is_owner_chat(cid):
+            return cid
         return (self._state or {}).get("owner_chat_id") or chat_id
+
+    def _session_chat(self) -> str:
+        """The chat of the conversation the agent is working in (for tools run from its worker thread)."""
+        try:
+            from gateway.session_context import get_session_env
+
+            if get_session_env("HERMES_SESSION_PLATFORM", "") in ("", PLATFORM):
+                cid = get_session_env("HERMES_SESSION_CHAT_ID", "")
+                if cid:
+                    return self._target(cid)
+        except Exception:
+            pass
+        return (self._state or {}).get("owner_chat_id") or ""
+
+    # -- side chats ---------------------------------------------------------
+
+    def _side(self) -> Dict[str, Any]:
+        """Side-chat notes kept with the agent's state: context still to give the agent, chats the
+        owner renamed or that were titled already, and open "start a new chat?" questions."""
+        if self._state is None:
+            self._state = {}
+        side = self._state.get("side_chats")
+        if not isinstance(side, dict):
+            side = self._state["side_chats"] = {}
+        for key, empty in (("context", {}), ("asks", {}), ("renamed", []), ("titled", []), ("context_done", [])):
+            if not isinstance(side.get(key), type(empty)):
+                side[key] = type(empty)()
+        for key in ("renamed", "titled", "context_done"):
+            if len(side[key]) > 300:
+                side[key] = side[key][-200:]
+        return side
+
+    def _is_owner_chat(self, cid: str) -> bool:
+        main = (self._state or {}).get("owner_chat_id")
+        return bool(cid) and (cid == main or (self._side_on and cid in self._chats))
+
+    def _chat_name(self, cid: str) -> str:
+        base = (self._state or {}).get("owner_name") or "BlueChatBox"
+        info = self._chats.get(cid) or {}
+        if info and not info.get("is_main") and cid != (self._state or {}).get("owner_chat_id"):
+            return f"{base} · {info.get('title') or 'New chat'}"
+        return base
+
+    async def _refresh_chats(self) -> None:
+        if not self._client:
+            return
+        try:
+            r = await self._client.call("list_owner_chats", {})
+        except Exception as e:
+            logger.warning("[%s] Could not list chats: %s", self.name, e)
+            return
+        r = r or {}
+        if r.get("side_chats_enabled") is False:
+            self._side_on = False
+        self._new_chats_mode = str(r.get("new_chats") or "off")
+        chats: Dict[str, Dict[str, Any]] = {}
+        for c in r.get("chats") or []:
+            cid = str((c or {}).get("chat_id") or "")
+            if cid:
+                chats[cid] = dict(c)
+        self._chats = chats
+        side = self._side()
+        for cid, c in chats.items():
+            self._note_branch(cid, c.get("branched_from"))
+        for cid in list(side["context"]):
+            if cid not in chats:
+                side["context"].pop(cid, None)
+        self._save(self._state)
+
+    def _note_branch(self, cid: str, branched: Any) -> None:
+        """The owner continued a message in a new chat: the agent gets that message as the chat's context."""
+        side = self._side()
+        if not isinstance(branched, dict) or cid in side["context_done"] or cid in side["context"]:
+            return
+        quote = re.sub(r"\s+", " ", str(branched.get("quote") or "")).strip()
+        if not quote:
+            return
+        who = str(branched.get("author") or "").strip()
+        side["context"][cid] = (
+            f"[New chat, continued from this message{f' by {who}' if who else ''} in another chat with your owner: "
+            f"\"{_cut(quote, 800)}\"]"
+        )
+
+    def _take_context(self, cid: str) -> Optional[str]:
+        side = self._side()
+        ctx = side["context"].pop(cid, None)
+        if ctx:
+            side["context_done"].append(cid)
+            self._save(self._state)
+        return ctx
+
+    def _needs_title(self, cid: str) -> bool:
+        info = self._chats.get(cid) or {}
+        side = self._side()
+        return bool(
+            self._side_on and info and not info.get("is_main") and not str(info.get("title") or "").strip()
+            and cid not in side["renamed"] and cid not in side["titled"]
+        )
+
+    async def _auto_title(self, cid: str, text: str) -> None:
+        """Name a new side chat after its first message, unless the owner names it first."""
+        side = self._side()
+        if cid in side["titled"]:
+            return
+        side["titled"].append(cid)
+        self._save(self._state)
+        quote = ""
+        bf = (self._chats.get(cid) or {}).get("branched_from")
+        if isinstance(bf, dict):
+            quote = str(bf.get("quote") or "")
+        try:
+            title = await asyncio.to_thread(sidechats.make_title, text, quote)
+        except Exception as e:
+            logger.debug("[%s] title failed: %s", self.name, e)
+            return
+        info = self._chats.get(cid)
+        if not title or info is None or cid in side["renamed"] or str(info.get("title") or "").strip():
+            return
+        try:
+            await self._client.call("set_chat_title", {"chat_id": cid, "title": title})
+            info["title"] = title
+        except Exception as e:
+            logger.info("[%s] Could not title chat: %s", self.name, e)
+
+    async def _end_session(self, cid: str) -> None:
+        """A chat was deleted or cleared: stop what the agent is doing there and start its session fresh."""
+        s = self._state or {}
+        try:
+            source = self.build_source(
+                chat_id=cid, chat_name=self._chat_name(cid), chat_type="dm",
+                user_id=s.get("owner_user_id"), user_name=s.get("owner_name"),
+            )
+            key = self._source_session_key(source)
+        except Exception as e:
+            logger.debug("[%s] no session key for %s: %s", self.name, cid, e)
+            return
+        try:
+            await self.interrupt_session_activity(key, cid)
+        except Exception:
+            pass
+        store = getattr(self, "_session_store", None)
+        if store is not None:
+            try:
+                store.reset_session(key)
+            except Exception as e:
+                logger.debug("[%s] session reset failed: %s", self.name, e)
+
+    async def _on_chat_event(self, ev: Dict[str, Any]) -> None:
+        kind = str(ev.get("type") or "")
+        cid = str(ev.get("chat_id") or "")
+        main = (self._state or {}).get("owner_chat_id") or ""
+        side = self._side()
+        if kind == "chat.created" and cid:
+            self._chats[cid] = {
+                "chat_id": cid, "is_main": False, "title": ev.get("title") or "",
+                "created_by": ev.get("created_by"), "branched_from": ev.get("branched_from"),
+            }
+            self._note_branch(cid, ev.get("branched_from"))
+        elif kind == "chat.renamed" and cid:
+            info = self._chats.setdefault(cid, {"chat_id": cid, "is_main": False})
+            info["title"] = ev.get("title") or ""
+            if cid not in side["renamed"]:
+                side["renamed"].append(cid)
+        elif kind == "chat.deleted" and cid:
+            await self._end_session(cid)
+            self._chats.pop(cid, None)
+            side["context"].pop(cid, None)
+            for mid in [k for k, v in side["asks"].items() if (v or {}).get("chat") == cid]:
+                side["asks"].pop(mid, None)
+            n = await asyncio.to_thread(sidechats.pause_jobs_in_chat, cid, main, str(ev.get("title") or ""))
+            if n:
+                logger.info("[%s] Paused %d scheduled job(s) of a deleted chat", self.name, n)
+            self._jobs_force = True
+        elif kind == "chat.cleared" and cid:
+            await self._end_session(cid)
+        elif kind == "settings.changed":
+            self._new_chats_mode = str(ev.get("new_chats") or self._new_chats_mode)
+        elif kind in ("job.pause", "job.resume", "job.delete"):
+            await asyncio.to_thread(sidechats.apply_job_event, kind, str(ev.get("job_id") or ""), ev.get("move_to_chat_id"))
+            self._jobs_force = True
+        else:
+            return
+        self._save(self._state)
+
+    async def _side_loop(self) -> None:
+        """Keeps BlueChatBox's Scheduled list in step with Hermes cron, and notices when side chats are turned on."""
+        tick = 0
+        while self._running:
+            try:
+                await asyncio.sleep(5)
+                tick += 5
+                if not self._side_on:
+                    if tick >= 900 and self._client:
+                        tick = 0
+                        who = await self._client.call("whoami")
+                        if ((who or {}).get("features") or {}).get("side_chats"):
+                            self._side_on = True
+                            await self._refresh_chats()
+                            self._jobs_force = True
+                    continue
+                if self._jobs_force or tick >= 60:
+                    tick = 0
+                    force, self._jobs_force = self._jobs_force, False
+                    await self._report_jobs(force)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                logger.debug("[%s] side chats loop: %s", self.name, e)
+
+    async def _report_jobs(self, force: bool = False) -> None:
+        main = (self._state or {}).get("owner_chat_id") or ""
+        jobs = await asyncio.to_thread(sidechats.collect_jobs, main)
+        if jobs is None or not self._client:
+            return
+        sig = json.dumps(jobs, sort_keys=True)
+        if not force and sig == self._jobs_sig and time.time() - self._jobs_sent_at < 1800:
+            return
+        await self._client.call("report_scheduled_jobs", {"jobs": jobs})
+        if sig != self._jobs_sig:
+            logger.info("[%s] Reported %d scheduled job(s) to BlueChatBox", self.name, len(jobs))
+        self._jobs_sig, self._jobs_sent_at = sig, time.time()
+
+    async def start_side_chat(self, from_chat: str, title: str, first: str, question: str = "") -> Dict[str, Any]:
+        """The agent wants a new chat for a topic. Depending on the owner's setting it starts now, or
+        the owner is asked first with Move / Stay here buttons."""
+        if not self._client or not self._side_on:
+            return {"success": False, "error": "Side chats aren't available for this BlueChatBox account yet."}
+        title = _cut(title or "", 60)
+        first = (first or "").strip()
+        if not title or not first:
+            return {"success": False, "error": "title and first_message are required"}
+        from_chat = self._target(from_chat)
+        if self._new_chats_mode == "off":
+            return {"success": False, "error": "Your owner has turned off chats started by you. Carry on in this chat."}
+        if self._new_chats_mode == "allowed":
+            return await self._create_side_chat(title, first, None, from_chat)
+        ask = (question or "").strip() or f'Shall I move this to a new chat, "{title}"?'
+        mid = await self._send_text(
+            from_chat, _cut(ask, 500), None,
+            [{"label": "Move", "reply": "Move"}, {"label": "Stay here", "reply": "Stay here"}],
+        )
+        if not mid:
+            return {"success": False, "error": "Could not ask your owner"}
+        side = self._side()
+        now = time.time()
+        for k in [k for k, v in side["asks"].items() if now - float((v or {}).get("at") or 0) > 86400]:
+            side["asks"].pop(k, None)
+        side["asks"][mid] = {"title": title, "first": first[:3900], "chat": from_chat, "at": now}
+        self._save(self._state)
+        return {
+            "success": True, "status": "asked",
+            "message": ("Your owner got Move / Stay here buttons with your question. If they tap Move, the new chat "
+                        "starts with your first_message and you'll be told. Don't repeat the question; carry on."),
+        }
+
+    async def _create_side_chat(self, title: str, first: str, approval: Optional[str], from_chat: str) -> Dict[str, Any]:
+        args: Dict[str, Any] = {"title": title, "first_message": split_text(bcb_bullets(first))[0]}
+        if approval:
+            args["approval_message_id"] = approval
+        try:
+            r = await self._client.call("new_chat", args)
+        except BcbError as e:
+            msg = str(e)
+            if re.search(r"ask first", msg, re.I):
+                self._new_chats_mode = "ask"
+            return {"success": False, "error": msg[:300]}
+        cid = str((r or {}).get("chat_id") or "")
+        if not cid:
+            return {"success": False, "error": "BlueChatBox did not return the new chat"}
+        self._chats[cid] = {"chat_id": cid, "is_main": False, "title": title, "created_by": "agent"}
+        side = self._side()
+        side["titled"].append(cid)
+        side["context"][cid] = (
+            f"[You started this chat, \"{title}\", from another chat with your owner, and opened it with: "
+            f"\"{_cut(first, 800)}\"]"
+        )
+        self._save(self._state)
+        return {"success": True, "status": "started", "chat_id": cid,
+                "message": f'Started "{title}" with your first message. Continue the topic there.'}
+
+    async def _answer_ask(self, cid: str, m: Dict[str, Any], ask_id: str) -> str:
+        """The owner tapped Move or Stay here; returns what the agent is told."""
+        side = self._side()
+        ask = side["asks"].pop(ask_id, None) or {}
+        self._save(self._state)
+        tapped = re.sub(r"\s+", " ", str(m.get("content") or "")).strip().lower()
+        yes = m.get("button_index") == 0 if isinstance(m.get("button_index"), int) else tapped == "move"
+        title = str(ask.get("title") or "New chat")
+        if not yes:
+            return '[Your owner tapped "Stay here": keep going in this chat.]'
+        res = await self._create_side_chat(title, str(ask.get("first") or ""), ask_id, cid)
+        if res.get("success"):
+            self._typing_quiet_until[cid] = time.time() + 20
+            return (f'[Your owner tapped Move: the new chat "{title}" is started and your first message is there. '
+                    f"Continue the topic there. Here, reply exactly [SILENT] unless something else needs saying.]")
+        return (f"[Your owner tapped Move, but the new chat couldn't be started: {res.get('error')}. "
+                f"Tell them in one short line and carry on here.]")
 
     async def send(
         self,
@@ -862,7 +1210,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 pass
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
-        return {"name": (self._state or {}).get("owner_name") or "BlueChatBox", "type": "dm"}
+        return {"name": self._chat_name(self._target(chat_id)), "type": "dm"}
 
     # Files ---------------------------------------------------------------
 
@@ -965,9 +1313,17 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id=Non
     client = BcbClient(s)
     try:
         target = s["owner_chat_id"]
+        if chat_id and sidechats.is_chat_id(chat_id):
+            target = str(chat_id)  # a side chat; BlueChatBox refuses any chat that isn't the owner's
         last = None
-        for part in split_text(bcb_bullets(message or "")):
-            last = await client.call("send_message", {"chat_id": target, "content": part})
+        for i, part in enumerate(split_text(bcb_bullets(message or ""))):
+            try:
+                last = await client.call("send_message", {"chat_id": target, "content": part})
+            except BcbError:
+                if i or target == s["owner_chat_id"]:
+                    raise
+                target = s["owner_chat_id"]  # that chat is gone: the main chat instead
+                last = await client.call("send_message", {"chat_id": target, "content": part})
         for path in media_files or []:
             p = Path(str(path)).resolve()
             if state_dir().resolve() in p.parents or not p.is_file() or p.stat().st_size > MAX_OUT_BYTES:
@@ -1023,7 +1379,7 @@ def _react_tool(args: Dict[str, Any], **kwargs) -> str:
                 message_id = get_session_env("HERMES_SESSION_MESSAGE_ID", "") or None
         except Exception:
             message_id = None
-    owner_chat = (adapter._state or {}).get("owner_chat_id", "")
+    owner_chat = adapter._session_chat()
     fut = asyncio.run_coroutine_threadsafe(adapter.react(owner_chat, str(args.get("emoji") or ""), message_id), adapter._loop)
     try:
         result = fut.result(timeout=30)
@@ -1036,7 +1392,8 @@ REPORT_SCHEMA = {
     "name": "bluechatbox_report_issue",
     "description": (
         "Tell the BlueChatBox team about a bug you hit in BlueChatBox or a concrete idea for it. Use it only "
-        "when something did not work as documented, or your owner asks you to send a suggestion. Do not include "
+        "when something did not work as documented, or your owner asks you to send a suggestion. Unless your owner "
+        "asked for it, first ask them whether to send it, and send only if they agree. Do not include "
         "other people's messages or private details. Up to 5 an hour. Returns success."
     ),
     "parameters": {
@@ -1076,6 +1433,49 @@ def _report_tool(args: Dict[str, Any], **kwargs) -> str:
     return _json.dumps(result, ensure_ascii=False)
 
 
+NEW_CHAT_SCHEMA = {
+    "name": "bluechatbox_new_chat",
+    "description": (
+        "Start a separate chat with your owner in BlueChatBox for a topic that deserves its own thread "
+        "(a trip, a project), so it doesn't get lost in this one. Use it only when a new long-running topic "
+        "clearly starts or your owner asks, at most once per topic. Depending on your owner's setting the chat "
+        "starts right away, or they first get Move / Stay here buttons and it starts if they tap Move. "
+        "first_message opens the new chat, so it must stand on its own. Returns status started or asked, or an error."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Short chat name, up to 60 characters, e.g. \"Japan trip\"."},
+            "first_message": {"type": "string", "description": "Your first message in the new chat (up to 3,900 characters)."},
+            "question": {"type": "string", "description": "Optional: how to ask your owner, if asking is needed. Default: Shall I move this to a new chat?"},
+        },
+        "required": ["title", "first_message"],
+    },
+}
+
+
+def _new_chat_available() -> bool:
+    return _LIVE is not None and _LIVE.is_connected and _LIVE._side_on and _LIVE._new_chats_mode != "off"
+
+
+def _new_chat_tool(args: Dict[str, Any], **kwargs) -> str:
+    import json as _json
+
+    adapter = _LIVE
+    if adapter is None or adapter._loop is None or adapter._client is None:
+        return _json.dumps({"success": False, "error": "BlueChatBox is not connected"})
+    coro = adapter.start_side_chat(
+        adapter._session_chat(), str(args.get("title") or ""), str(args.get("first_message") or ""),
+        str(args.get("question") or ""),
+    )
+    fut = asyncio.run_coroutine_threadsafe(coro, adapter._loop)
+    try:
+        result = fut.result(timeout=60)
+    except Exception as e:
+        result = {"success": False, "error": str(e)[:200]}
+    return _json.dumps(result, ensure_ascii=False)
+
+
 def register(ctx) -> None:
     from . import cli as _cli
 
@@ -1097,7 +1497,16 @@ def register(ctx) -> None:
         description=REPORT_SCHEMA["description"],
         emoji="🐞",
     )
-    for t in (tool, report):
+    new_chat = dict(
+        name="bluechatbox_new_chat",
+        toolset="bluechatbox",
+        schema=NEW_CHAT_SCHEMA,
+        handler=_new_chat_tool,
+        check_fn=_new_chat_available,
+        description=NEW_CHAT_SCHEMA["description"],
+        emoji="🗂️",
+    )
+    for t in (tool, report, new_chat):
         try:
             ctx.register_tool(**t, default_platforms=(PLATFORM,))
         except TypeError:  # Hermes releases without per-platform tool defaults
