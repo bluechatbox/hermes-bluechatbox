@@ -37,6 +37,8 @@ def make_title(text: str, extra: str = "") -> Optional[str]:
     src = (text or "").strip() or (extra or "").strip()
     if not src:
         return None
+    if text and extra:  # "Continue in new chat": the quoted message says what the chat is about
+        src = f"{text.strip()}\n\n(Continuing from: {_cut(extra, 300)})"
     title: Optional[str] = None
     try:
         from agent.title_generator import generate_title
