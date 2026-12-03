@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import base64
-import json
 import logging
 import mimetypes
 import os
@@ -56,7 +55,7 @@ logger = logging.getLogger(__name__)
 # Older Hermes releases post tool progress ("😀 bluechatbox_react...") without asking the adapter;
 # a reaction speaks for itself, so that line is dropped.
 _REACT_PROGRESS = re.compile(r"^\S{1,4}\s+bluechatbox_react(\.\.\.|[:(].*)?$", re.S)
-NEGATIVE_REACTIONS = {"👎", "😠", "😡", "😕", "🙁", "☹️", "🤦", "🤦‍♂️", "🤦‍♀️"}
+NEGATIVE_REACTIONS = {"\U0001f44e", "\U0001f620", "\U0001f621", "\U0001f615", "\U0001f641", "\u2639\ufe0f", "\U0001f926", "\U0001f926\u200d\u2642\ufe0f", "\U0001f926\u200d\u2640\ufe0f"}
 _SILENT = re.compile(r"^\[?(SILENT|NO[_ ]REPLY)\]?$", re.I)  # the agent chose not to reply
 
 
@@ -88,6 +87,8 @@ def tool_status(name: str) -> Optional[str]:
 
 # The running adapter, so the bluechatbox_react tool can reach it from the agent's worker thread.
 _LIVE: Optional["BlueChatBoxAdapter"] = None
+# The plugin context from register(), for ctx.llm (titles for new side chats).
+_CTX: Any = None
 
 PLATFORM = "bluechatbox"
 # BlueChatBox accepts up to 4,000 characters per message; leave room for the split.
@@ -253,9 +254,6 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._new_chats_mode = "off"
         self._chats: Dict[str, Dict[str, Any]] = {}
         self._side_task: Optional[asyncio.Task] = None
-        self._jobs_sig: Optional[str] = None
-        self._jobs_sent_at = 0.0
-        self._jobs_force = True
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -881,7 +879,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         """Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them."""
         try:
             await self._client.call("set_capabilities", {
-                "side_chats": True, "scheduled": True, "long_tasks": False,
+                "side_chats": True, "scheduled": False, "long_tasks": False,
                 "plugin": "hermes-bluechatbox", "plugin_version": PLUGIN_VERSION,
             }, timeout=20)
         except Exception as e:  # a server without set_capabilities
@@ -954,11 +952,18 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         bf = (self._chats.get(cid) or {}).get("branched_from")
         if isinstance(bf, dict):
             quote = str(bf.get("quote") or "")
-        try:
-            title = await asyncio.to_thread(sidechats.make_title, text, quote)
-        except Exception as e:
-            logger.debug("[%s] title failed: %s", self.name, e)
-            return
+        title = None
+        llm = getattr(_CTX, "llm", None)
+        if llm is not None and text.strip():
+            try:  # the user's own model, through Hermes's plugin LLM access
+                r = await llm.acomplete(
+                    messages=[{"role": "user", "content": sidechats.title_prompt(text, quote)}],
+                    max_tokens=30, timeout=20, purpose="bluechatbox.chat-title",
+                )
+                title = sidechats.clean_title(getattr(r, "text", "") or "")
+            except Exception as e:
+                logger.debug("[%s] title model unavailable: %s", self.name, e)
+        title = title or sidechats.opening_words(text) or sidechats.opening_words(quote)
         info = self._chats.get(cid)
         if not title or info is None or cid in side["renamed"] or str(info.get("title") or "").strip():
             return
@@ -998,7 +1003,6 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         kind = str(ev.get("type") or "")
         logger.info("[%s] Chat event %s", self.name, kind)
         cid = str(ev.get("chat_id") or "")
-        main = (self._state or {}).get("owner_chat_id") or ""
         side = self._side()
         if kind == "chat.created" and cid:
             self._chats[cid] = {
@@ -1017,58 +1021,28 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             side["context"].pop(cid, None)
             for mid in [k for k, v in side["asks"].items() if (v or {}).get("chat") == cid]:
                 side["asks"].pop(mid, None)
-            n = await asyncio.to_thread(sidechats.pause_jobs_in_chat, cid, main, str(ev.get("title") or ""))
-            if n:
-                logger.info("[%s] Paused %d scheduled job(s) of a deleted chat", self.name, n)
-            self._jobs_force = True
         elif kind == "chat.cleared" and cid:
             await self._end_session(cid)
         elif kind == "settings.changed":
             self._new_chats_mode = str(ev.get("new_chats") or self._new_chats_mode)
-        elif kind in ("job.pause", "job.resume", "job.delete"):
-            await asyncio.to_thread(sidechats.apply_job_event, kind, str(ev.get("job_id") or ""), ev.get("move_to_chat_id"))
-            self._jobs_force = True
         else:
             return
         self._save(self._state)
 
     async def _side_loop(self) -> None:
-        """Keeps BlueChatBox's Scheduled list in step with Hermes cron, and notices when side chats are turned on."""
-        tick = 0
+        """Notices when side chats are turned on for this account (checked every 15 minutes while off)."""
         while self._running:
             try:
-                await asyncio.sleep(5)
-                tick += 5
-                if not self._side_on:
-                    if tick >= 900 and self._client:
-                        tick = 0
-                        who = await self._client.call("whoami")
-                        if ((who or {}).get("features") or {}).get("side_chats"):
-                            self._side_on = True
-                            await self._refresh_chats()
-                            self._jobs_force = True
-                    continue
-                if self._jobs_force or tick >= 60:
-                    tick = 0
-                    force, self._jobs_force = self._jobs_force, False
-                    await self._report_jobs(force)
+                await asyncio.sleep(900)
+                if not self._side_on and self._client:
+                    who = await self._client.call("whoami")
+                    if ((who or {}).get("features") or {}).get("side_chats"):
+                        self._side_on = True
+                        await self._refresh_chats()
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                logger.debug("[%s] side chats loop: %s", self.name, e)
-
-    async def _report_jobs(self, force: bool = False) -> None:
-        main = (self._state or {}).get("owner_chat_id") or ""
-        jobs = await asyncio.to_thread(sidechats.collect_jobs, main)
-        if jobs is None or not self._client:
-            return
-        sig = json.dumps(jobs, sort_keys=True)
-        if not force and sig == self._jobs_sig and time.time() - self._jobs_sent_at < 1800:
-            return
-        await self._client.call("report_scheduled_jobs", {"jobs": jobs})
-        if sig != self._jobs_sig:
-            logger.info("[%s] Reported %d scheduled job(s) to BlueChatBox", self.name, len(jobs))
-        self._jobs_sig, self._jobs_sent_at = sig, time.time()
+                logger.debug("[%s] side chats check: %s", self.name, e)
 
     async def start_side_chat(self, from_chat: str, title: str, first: str, question: str = "") -> Dict[str, Any]:
         """The agent wants a new chat for a topic. Depending on the owner's setting it starts now, or
@@ -1499,6 +1473,9 @@ def _new_chat_tool(args: Dict[str, Any], **kwargs) -> str:
 
 def register(ctx) -> None:
     from . import cli as _cli
+
+    global _CTX
+    _CTX = ctx
 
     tool = dict(
         name="bluechatbox_react",
