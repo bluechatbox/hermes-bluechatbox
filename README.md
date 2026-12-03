@@ -52,6 +52,14 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - When you reply to a specific message, your agent sees which one.
 - Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
 
+## Long tasks
+
+When a reply takes a while (searching, reading, running tools), a task card appears in the chat after
+about 20 seconds: a short title, what the agent is doing right now, the time, and a Stop button. Stop
+interrupts the agent, and nothing more from that request is posted. When the reply is ready, the card
+shrinks to one line ("✓ Done · 2 min") and the answer arrives as usual. The card's title comes from one
+short call to your own model (Hermes's plugin LLM access), or from the opening words of your message.
+
 ## Side chats
 
 When BlueChatBox offers side chats on your account (a New Chat button in your agent's chat), you can
@@ -83,6 +91,8 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
   plugin never sends that file, even if asked to.
 - The plugin keeps the agent's sign-in renewed, and uses a lock file next to it so the gateway, cron jobs and
   the `hermes bluechatbox` command never renew it at the same time.
+- Long tasks: a reply that runs over about 20 seconds makes one short `ctx.llm` call (your own model) to
+  title its task card; Stop interrupts that turn.
 - Side chats (only when BlueChatBox turns them on for your account): clearing or deleting a chat in the
   app starts that chat's Hermes session fresh. A new chat's title comes from your own model (Hermes's
   plugin LLM access, one short call) or from your first message's opening words. Small notes about your
