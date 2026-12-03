@@ -51,6 +51,21 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - When you reply to a specific message, your agent sees which one.
 - Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
 
+## Side chats
+
+When BlueChatBox offers side chats on your account (a New Chat button in your agent's chat), you can
+have several chats with your agent, one per topic. Each chat is its own Hermes session.
+
+- Start one from the chat header, or long-press a message and choose "Continue in new chat": your
+  agent gets that message as the new chat's context.
+- A new chat you start is named after your first message; renaming it yourself keeps your name.
+- Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you
+  get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
+- Cron jobs that deliver to BlueChatBox show in the chat's Scheduled list, where you can pause,
+  resume or delete them. A job made in a side chat (`deliver=origin`) posts there.
+- Clearing a chat starts its session fresh. Deleting a side chat ends its session and pauses its
+  jobs; "Resume here" moves a job to the chat you're in.
+
 ## Tips
 
 - While your agent uses a tool, BlueChatBox shows what it's doing beside the typing dots

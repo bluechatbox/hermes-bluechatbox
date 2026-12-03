@@ -1,7 +1,7 @@
 name: bluechatbox
 label: BlueChatBox
 kind: platform
-version: 0.4.3
+version: 0.5.0
 description: >
   Chat with your Hermes agent in BlueChatBox, a free messenger for iPhone,
   Android, Mac and the web. Your agent gets its own BlueChatBox account; you
@@ -18,6 +18,7 @@ author: BlueChatBox
 provides_tools:
   - bluechatbox_react
   - bluechatbox_report_issue
+  - bluechatbox_new_chat
 requires_hermes: ">=0.19.0"
 homepage: https://bluechatbox.com/guides/ai-agent-inbox
 optional_env:
