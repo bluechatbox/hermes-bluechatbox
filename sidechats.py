@@ -31,6 +31,14 @@ def title_prompt(text: str, quote: str = "") -> str:
     )
 
 
+def task_title_prompt(text: str) -> str:
+    return (
+        "Name the task this message asks for in 2 to 6 words, starting with a verb (for example \"Compare travel "
+        "strollers\"). Reply with the name only: no quotes, no trailing punctuation, in the message's language.\n\n"
+        f'Message: "{_cut(text, 600)}"'
+    )
+
+
 def clean_title(raw: str) -> Optional[str]:
     t = (raw or "").strip().split("\n")[0]
     t = re.sub(r"^(title\s*:\s*)", "", t, flags=re.I).strip().strip("\"'“”*#").rstrip(". ").strip()

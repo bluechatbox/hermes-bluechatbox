@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 DEFAULT_BASE = "https://bluechatbox.com"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 # Send our own User-Agent: some default client signatures are refused by the BlueChatBox firewall.
 USER_AGENT = f"hermes-bluechatbox/{VERSION}"
 

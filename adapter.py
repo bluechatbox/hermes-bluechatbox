@@ -21,6 +21,7 @@ import mimetypes
 import os
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -101,6 +102,10 @@ RECONNECT_BACKOFF = [1, 2, 5, 10, 30, 60]
 # so edits are spaced out; the last one always goes through.
 STREAM_EDIT_SECONDS = 1.5
 EDIT_WINDOW_SECONDS = 9.5 * 60  # BlueChatBox allows edits for 10 minutes
+# Long tasks: a reply still being worked on after this long gets a task card (title, current step,
+# time, and a Stop button in the app). Card updates are silent and spaced out.
+TASK_CARD_AFTER_SECONDS = 20
+TASK_UPDATE_SECONDS = 5
 
 # Attachments arrive inside the message text as tokens:
 #   images  ![image](URL#w=..&h=..)
@@ -254,6 +259,10 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._new_chats_mode = "off"
         self._chats: Dict[str, Dict[str, Any]] = {}
         self._side_task: Optional[asyncio.Task] = None
+        self._tasks_on = False  # whoami.features.long_tasks
+        self._tracks: Dict[str, Dict[str, Any]] = {}  # inbound message id -> its turn (and task card)
+        self._last_out: Dict[str, float] = {}  # chat -> when the agent last posted there
+        self._activity: Dict[str, str] = {}  # chat -> latest thing the agent did there (a task card's step)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -283,6 +292,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             state["owner_user_id"] = owner["user_id"]
             self._save(state)
         self._side_on = bool(((who or {}).get("features") or {}).get("side_chats"))
+        self._tasks_on = bool(((who or {}).get("features") or {}).get("long_tasks"))
         await self._set_capabilities()
         if self._side_on:
             await self._refresh_chats()
@@ -677,6 +687,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         mid = _message_id(last)
         if mid:
             self._sent_at[mid] = time.time()
+            self._last_out[chat_id] = time.time()
             if len(self._sent_at) > 500:
                 self._sent_at = dict(list(self._sent_at.items())[-250:])
         return mid
@@ -745,6 +756,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             chat = self._session_chat()
             if status and chat:
                 self._status[chat] = (status, time.time())
+                self._activity[chat] = status
                 self._typing_quiet_until.pop(chat, None)
                 self._schedule(self.send_typing(chat))
             return None
@@ -773,6 +785,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         target = self._target(chat_id)
         if text:
             self._typing_quiet_until.pop(target, None)
+            shown = self._status_for(target)
+            if shown:
+                self._activity[target] = shown  # the task card's current step
         self._schedule(self.send_typing(target))
 
     def _status_for(self, target: str) -> Optional[str]:
@@ -879,7 +894,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         """Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them."""
         try:
             await self._client.call("set_capabilities", {
-                "side_chats": True, "scheduled": False, "long_tasks": False,
+                "side_chats": True, "scheduled": False, "long_tasks": True,
                 "plugin": "hermes-bluechatbox", "plugin_version": PLUGIN_VERSION,
             }, timeout=20)
         except Exception as e:  # a server without set_capabilities
@@ -1016,11 +1031,15 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             if cid not in side["renamed"]:
                 side["renamed"].append(cid)
         elif kind == "chat.deleted" and cid:
+            for t in [t for t in self._tracks.values() if t["chat"] == cid]:
+                t["stopped"] = True  # the chat is gone: its work stops with it
             await self._end_session(cid)
             self._chats.pop(cid, None)
             side["context"].pop(cid, None)
             for mid in [k for k, v in side["asks"].items() if (v or {}).get("chat") == cid]:
                 side["asks"].pop(mid, None)
+        elif kind == "task.stop":
+            await self._stop_task(str(ev.get("message_id") or ""), str(ev.get("task_id") or ""))
         elif kind == "chat.cleared" and cid:
             await self._end_session(cid)
         elif kind == "settings.changed":
@@ -1028,6 +1047,134 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         else:
             return
         self._save(self._state)
+
+    # -- long tasks ----------------------------------------------------------
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """A turn began. If it is still running after a short while, it gets a task card."""
+        try:
+            await super().on_processing_start(event)
+        except Exception:
+            pass
+        mid = str(getattr(event, "message_id", "") or "")
+        chat = str(getattr(getattr(event, "source", None), "chat_id", "") or "")
+        if not self._tasks_on or not mid or not chat or mid.startswith("reaction:") or not self._is_owner_chat(chat):
+            return
+        self._activity.pop(chat, None)
+        track = {
+            "chat": chat, "event": event, "started": time.time(), "task_id": uuid.uuid4().hex[:16],
+            "title": sidechats.opening_words(getattr(event, "text", "") or "") or "Your request",
+            "card": None, "step": "", "stopped": False, "done": False,
+        }
+        self._tracks[mid] = track
+        track["runner"] = asyncio.create_task(self._run_card(track))
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
+        try:
+            await super().on_processing_complete(event, outcome)
+        except Exception:
+            pass
+        track = self._tracks.pop(str(getattr(event, "message_id", "") or ""), None)
+        if not track:
+            return
+        track["done"] = True
+        runner = track.get("runner")
+        if runner and not runner.done():
+            runner.cancel()
+        if track["card"]:
+            name = str(getattr(outcome, "name", outcome) or "").upper()
+            status = "stopped" if track["stopped"] or "CANCEL" in name else ("failed" if "FAIL" in name else "done")
+            await self._edit_card(track, status)
+
+    def _task_payload(self, track: Dict[str, Any], status: str) -> Dict[str, Any]:
+        task: Dict[str, Any] = {"id": track["task_id"], "title": track["title"], "status": status,
+                                "started_at": datetime.fromtimestamp(track["started"], tz=timezone.utc).isoformat()}
+        if track["step"] and status == "running":
+            task["step"] = track["step"]
+        return task
+
+    @staticmethod
+    def _card_text(track: Dict[str, Any], status: str) -> str:
+        """What apps without task cards show."""
+        if status == "running":
+            return f"⏳ Working on: {track['title']}"
+        mins = max(1, round((time.time() - track["started"]) / 60))
+        word = {"done": "✓ Done", "stopped": "■ Stopped", "failed": "✕ Failed"}.get(status, "✓ Done")
+        return f"{word}: {track['title']} · {mins} min"
+
+    async def _run_card(self, track: Dict[str, Any]) -> None:
+        """Posts the card once the turn has run a while (not mid-answer), then keeps its step current."""
+        try:
+            await asyncio.sleep(TASK_CARD_AFTER_SECONDS)
+            while not track["done"] and time.time() - self._last_out.get(track["chat"], 0) < 8:
+                await asyncio.sleep(2)  # the agent is posting right now: wait for a quiet moment
+            if track["done"] or not self._client:
+                return
+            track["title"] = await self._task_title(getattr(track["event"], "text", "") or "") or track["title"]
+            if track["done"]:
+                return
+            track["step"] = self._activity.get(track["chat"], "")
+            r = await self._client.call("send_message", {
+                "chat_id": track["chat"], "content": self._card_text(track, "running"),
+                "task": self._task_payload(track, "running"),
+            })
+            track["card"] = _message_id(r)
+            track["sent"] = track["step"]
+            while not track["done"] and track["card"]:
+                await asyncio.sleep(TASK_UPDATE_SECONDS)
+                step = self._activity.get(track["chat"]) or track["step"]
+                if step != track.get("sent") and not track["done"]:
+                    track["step"] = step
+                    await self._edit_card(track, "running")
+                    track["sent"] = step
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logger.info("[%s] Task card: %s", self.name, e)
+
+    async def _task_title(self, text: str) -> Optional[str]:
+        """A short title for the card ("Compare travel strollers"), from the user's own model via ctx.llm."""
+        llm = getattr(_CTX, "llm", None)
+        if llm is None or not text.strip():
+            return None
+        try:
+            r = await asyncio.wait_for(llm.acomplete(
+                messages=[{"role": "user", "content": sidechats.task_title_prompt(text)}],
+                max_tokens=24, timeout=8, purpose="bluechatbox.task-title",
+            ), timeout=10)
+            return sidechats.clean_title(getattr(r, "text", "") or "")
+        except Exception as e:
+            logger.debug("[%s] task title: %s", self.name, e)
+            return None
+
+    async def _edit_card(self, track: Dict[str, Any], status: str) -> None:
+        if not self._client or not track.get("card"):
+            return
+        try:
+            await self._client.call("edit_message", {
+                "message_id": track["card"], "content": self._card_text(track, status),
+                "task": self._task_payload(track, status),
+            })
+        except Exception as e:
+            logger.info("[%s] Task card update failed: %s", self.name, e)
+
+    def _stopped_in(self, chat_id: str) -> bool:
+        target = self._target(chat_id)
+        return any(t["stopped"] and not t["done"] and t["chat"] == target for t in self._tracks.values())
+
+    async def _stop_task(self, card_id: str, task_id: str) -> None:
+        """The owner tapped Stop on a task card: interrupt that turn."""
+        for track in list(self._tracks.values()):
+            if (card_id and track.get("card") == card_id) or (task_id and track["task_id"] == task_id):
+                track["stopped"] = True
+                try:
+                    key = self._event_session_key(track["event"])
+                    await self.interrupt_session_activity(key, track["chat"])
+                except Exception as e:
+                    logger.warning("[%s] Could not stop the task: %s", self.name, e)
+                await self._edit_card(track, "stopped")
+                return
+        logger.info("[%s] Stop for a task that is no longer running", self.name)
 
     async def _side_loop(self) -> None:
         """Notices when side chats are turned on for this account (checked every 15 minutes while off)."""
@@ -1131,6 +1278,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="BlueChatBox is not connected")
         content = re.sub(r"\s*\u2589\s*$", "", content or "")  # Hermes's streaming cursor
+        if self._stopped_in(chat_id):
+            return SendResult(success=True)  # the owner tapped Stop: the rest of that turn isn't posted
         if not content.strip() or _REACT_PROGRESS.match(content.strip()) or _SILENT.match(content.strip()):
             return SendResult(success=True)
         chat_id = self._target(chat_id)
