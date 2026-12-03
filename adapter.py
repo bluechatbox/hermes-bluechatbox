@@ -1504,12 +1504,30 @@ REACT_SCHEMA = {
 }
 
 
+def _owner_session() -> bool:
+    """BlueChatBox tools act on the owner's private chats, so they run only in a BlueChatBox conversation
+    (BlueChatBox lets only the owner talk to the agent) or the local CLI, never for someone reaching the
+    agent through another platform."""
+    try:
+        from gateway.session_context import get_session_env
+
+        return get_session_env("HERMES_SESSION_PLATFORM", "") in ("", PLATFORM)
+    except Exception:
+        return True
+
+
+_NOT_OWNER = "BlueChatBox tools only work in your BlueChatBox chats or the local CLI."
+
+
 def _react_available() -> bool:
     return _LIVE is not None and _LIVE.is_connected
 
 
 def _react_tool(args: Dict[str, Any], **kwargs) -> str:
     import json as _json
+
+    if not _owner_session():
+        return _json.dumps({"success": False, "error": _NOT_OWNER})
 
     adapter = _LIVE
     if adapter is None or adapter._loop is None:
@@ -1555,6 +1573,9 @@ REPORT_SCHEMA = {
 
 def _report_tool(args: Dict[str, Any], **kwargs) -> str:
     import json as _json
+
+    if not _owner_session():
+        return _json.dumps({"success": False, "error": _NOT_OWNER})
 
     adapter = _LIVE
     if adapter is None or adapter._loop is None or adapter._client is None:
@@ -1604,6 +1625,9 @@ def _new_chat_available() -> bool:
 
 def _new_chat_tool(args: Dict[str, Any], **kwargs) -> str:
     import json as _json
+
+    if not _owner_session():
+        return _json.dumps({"success": False, "error": _NOT_OWNER})
 
     adapter = _LIVE
     if adapter is None or adapter._loop is None or adapter._client is None:
