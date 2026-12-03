@@ -38,6 +38,7 @@ from gateway.platforms.base import (
     cache_media_bytes,
 )
 
+from .client import VERSION as PLUGIN_VERSION
 from .client import (
     DEFAULT_BASE,
     BcbAuthError,
@@ -284,6 +285,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             state["owner_user_id"] = owner["user_id"]
             self._save(state)
         self._side_on = bool(((who or {}).get("features") or {}).get("side_chats"))
+        await self._set_capabilities()
         if self._side_on:
             await self._refresh_chats()
         self._cursor = {k: int(v) for k, v in (state.get("cursor") or {}).items()}
@@ -477,10 +479,10 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._typing_quiet_until.pop(cid, None)
         self._status.pop(cid, None)
         # The owner answered a "start a new chat?" question with a button.
-        note = None
+        note, quiet = None, False
         ab = str(m.get("answered_button") or "")
         if ab and ab in self._side()["asks"]:
-            note = await self._answer_ask(cid, m, ab)
+            note, quiet = await self._answer_ask(cid, m, ab)
         text, items = parse_attachments(str(m.get("content") or ""))
         if note:
             text = note
@@ -542,7 +544,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             ts = datetime.fromisoformat(str(m.get("created_at")).replace("Z", "+00:00"))
         except (TypeError, ValueError):
             ts = datetime.now(tz=timezone.utc)
+        extra: Dict[str, Any] = {}
+        if quiet and "reply_expected" in {f.name for f in dataclasses.fields(MessageEvent)}:
+            extra["reply_expected"] = False  # the work moved to the new chat: no reply needed here
         event = MessageEvent(
+            **extra,
             text=text,
             message_type=mtype,
             source=source,
@@ -871,6 +877,16 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             return f"{base} · {info.get('title') or 'New chat'}"
         return base
 
+    async def _set_capabilities(self) -> None:
+        """Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them."""
+        try:
+            await self._client.call("set_capabilities", {
+                "side_chats": True, "scheduled": True, "long_tasks": False,
+                "plugin": "hermes-bluechatbox", "plugin_version": PLUGIN_VERSION,
+            }, timeout=20)
+        except Exception as e:  # a server without set_capabilities
+            logger.debug("[%s] set_capabilities: %s", self.name, e)
+
     async def _refresh_chats(self) -> None:
         if not self._client:
             return
@@ -962,7 +978,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             )
             key = self._source_session_key(source)
         except Exception as e:
-            logger.debug("[%s] no session key for %s: %s", self.name, cid, e)
+            logger.warning("[%s] No session to reset for a cleared chat: %s", self.name, e)
             return
         try:
             await self.interrupt_session_activity(key, cid)
@@ -971,12 +987,16 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         store = getattr(self, "_session_store", None)
         if store is not None:
             try:
-                store.reset_session(key)
+                done = store.reset_session(key)
+                logger.info("[%s] Chat cleared or deleted: session %s", self.name, "started fresh" if done else "had nothing to reset")
             except Exception as e:
-                logger.debug("[%s] session reset failed: %s", self.name, e)
+                logger.warning("[%s] Session reset failed: %s", self.name, e)
+        else:
+            logger.warning("[%s] No session store: a cleared chat keeps its session", self.name)
 
     async def _on_chat_event(self, ev: Dict[str, Any]) -> None:
         kind = str(ev.get("type") or "")
+        logger.info("[%s] Chat event %s", self.name, kind)
         cid = str(ev.get("chat_id") or "")
         main = (self._state or {}).get("owner_chat_id") or ""
         side = self._side()
@@ -1080,7 +1100,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         return {
             "success": True, "status": "asked",
             "message": ("Your owner got Move / Stay here buttons with your question. If they tap Move, the new chat "
-                        "starts with your first_message and you'll be told. Don't repeat the question; carry on."),
+                        "starts with your first_message and you'll be told. Don't repeat the question or mention the "
+                        "buttons: reply exactly [SILENT] unless you have something else to say."),
         }
 
     async def _create_side_chat(self, title: str, first: str, approval: Optional[str], from_chat: str) -> Dict[str, Any]:
@@ -1108,8 +1129,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         return {"success": True, "status": "started", "chat_id": cid,
                 "message": f'Started "{title}" with your first message. Continue the topic there.'}
 
-    async def _answer_ask(self, cid: str, m: Dict[str, Any], ask_id: str) -> str:
-        """The owner tapped Move or Stay here; returns what the agent is told."""
+    async def _answer_ask(self, cid: str, m: Dict[str, Any], ask_id: str) -> Tuple[str, bool]:
+        """The owner tapped Move or Stay here; returns what the agent is told, and whether no reply is needed."""
         side = self._side()
         ask = side["asks"].pop(ask_id, None) or {}
         self._save(self._state)
@@ -1117,14 +1138,14 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         yes = m.get("button_index") == 0 if isinstance(m.get("button_index"), int) else tapped == "move"
         title = str(ask.get("title") or "New chat")
         if not yes:
-            return '[Your owner tapped "Stay here": keep going in this chat.]'
+            return '[Your owner tapped "Stay here": keep going in this chat.]', False
         res = await self._create_side_chat(title, str(ask.get("first") or ""), ask_id, cid)
         if res.get("success"):
             self._typing_quiet_until[cid] = time.time() + 20
             return (f'[Your owner tapped Move: the new chat "{title}" is started and your first message is there. '
-                    f"Continue the topic there. Here, reply exactly [SILENT] unless something else needs saying.]")
+                    f"Continue the topic there. Here, reply exactly [SILENT] unless something else needs saying.]"), True
         return (f"[Your owner tapped Move, but the new chat couldn't be started: {res.get('error')}. "
-                f"Tell them in one short line and carry on here.]")
+                f"Tell them in one short line and carry on here.]"), False
 
     async def send(
         self,
@@ -1534,7 +1555,8 @@ def register(ctx) -> None:
             "for a list, start each line with \"• \". Up to 4,000 characters per message. "
             "You can send photos and files natively: write MEDIA:/absolute/path/to/file on its own line in your "
             "response (images show in the chat, other files as download cards; up to 10 MB each). A bare file "
-            "path is shown as text and not sent."
+            "path is shown as text and not sent. Your owner may have several chats with you (side chats), each its own "
+            "conversation; when a big new topic deserves its own chat, the bluechatbox_new_chat tool (if listed) starts one."
         ),
     )
     try:
