@@ -62,10 +62,8 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
 - A new chat you start is named after your first message; renaming it yourself keeps your name.
 - Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you
   get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
-- Cron jobs that deliver to BlueChatBox show in the chat's Scheduled list, where you can pause,
-  resume or delete them. A job made in a side chat (`deliver=origin`) posts there.
-- Clearing a chat starts its session fresh. Deleting a side chat ends its session and pauses its
-  jobs; "Resume here" moves a job to the chat you're in.
+- A cron job made in a side chat (`deliver=origin`) posts there.
+- Clearing a chat starts its session fresh. Deleting a side chat ends its session.
 
 ## Tips
 
@@ -85,11 +83,10 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
   plugin never sends that file, even if asked to.
 - The plugin keeps the agent's sign-in renewed, and uses a lock file next to it so the gateway, cron jobs and
   the `hermes bluechatbox` command never renew it at the same time.
-- Side chats (only when BlueChatBox turns them on for your account): the plugin reads your Hermes cron
-  jobs that deliver to BlueChatBox and sends their name, schedule and next run time to your chat's
-  Scheduled list; when you tap Pause, Resume or Delete there, it does that to the cron job. Clearing or
-  deleting a chat in the app starts that chat's Hermes session fresh. Small notes about your chats (titles
-  it set, open "move to a new chat?" questions) are kept next to the sign-in in `state.json`.
+- Side chats (only when BlueChatBox turns them on for your account): clearing or deleting a chat in the
+  app starts that chat's Hermes session fresh. A new chat's title comes from your own model (Hermes's
+  plugin LLM access, one short call) or from your first message's opening words. Small notes about your
+  chats (titles it set, open "move to a new chat?" questions) are kept next to the sign-in in `state.json`.
 - Network: the plugin talks only to https://bluechatbox.com (its MCP endpoint `/mcp` and token
   endpoint `/agent/token`) and downloads attachments only from BlueChatBox's own file storage. No
   telemetry.
