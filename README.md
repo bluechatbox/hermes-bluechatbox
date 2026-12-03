@@ -41,7 +41,8 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - Your agent can react to your messages with an emoji (the `bluechatbox_react` tool, on for
   BlueChatBox only). Turn it off with `hermes tools`.
 - Your agent can send a bug report or a suggestion to the BlueChatBox team (the
-  `bluechatbox_report_issue` tool): just ask it to, e.g. "tell BlueChatBox that…". Up to 5 an hour.
+  `bluechatbox_report_issue` tool): just ask it to, e.g. "tell BlueChatBox that…". If it runs into a problem
+  on its own, it asks you before sending. Up to 5 an hour.
 - Buttons: when Hermes asks you to choose (a question with options, an approval, a confirmation like
   `/new`), the choices appear as buttons you can tap. Typing the answer still works.
 - Streaming: with `streaming.enabled: true` in your Hermes config, replies appear as they're written
@@ -84,6 +85,11 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
   plugin never sends that file, even if asked to.
 - The plugin keeps the agent's sign-in renewed, and uses a lock file next to it so the gateway, cron jobs and
   the `hermes bluechatbox` command never renew it at the same time.
+- Side chats (only when BlueChatBox turns them on for your account): the plugin reads your Hermes cron
+  jobs that deliver to BlueChatBox and sends their name, schedule and next run time to your chat's
+  Scheduled list; when you tap Pause, Resume or Delete there, it does that to the cron job. Clearing or
+  deleting a chat in the app starts that chat's Hermes session fresh. Small notes about your chats (titles
+  it set, open "move to a new chat?" questions) are kept next to the sign-in in `state.json`.
 - Network: the plugin talks only to https://bluechatbox.com (its MCP endpoint `/mcp` and token
   endpoint `/agent/token`) and downloads attachments only from BlueChatBox's own file storage. No
   telemetry.
