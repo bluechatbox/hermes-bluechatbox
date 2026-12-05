@@ -1004,15 +1004,18 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             await self.interrupt_session_activity(key, cid)
         except Exception:
             pass
-        store = getattr(self, "_session_store", None)
-        if store is not None:
-            try:
-                done = store.reset_session(key)
-                logger.info("[%s] Chat cleared or deleted: session %s", self.name, "started fresh" if done else "had nothing to reset")
-            except Exception as e:
-                logger.warning("[%s] Session reset failed: %s", self.name, e)
-        else:
-            logger.warning("[%s] No session store: a cleared chat keeps its session", self.name)
+        # The owner's /new, delivered like any message they send, so the gateway's own reset runs
+        # (cached agent, running slot, per-conversation state, session-reset hooks). The bundled
+        # Discord adapter maps its native "new" command the same way.
+        try:
+            await self.handle_message(MessageEvent(
+                text="/new", message_type=MessageType.COMMAND, source=source, raw_message=None,
+                message_id=f"bluechatbox-reset:{cid}:{int(time.time() * 1000)}",
+                timestamp=datetime.now(tz=timezone.utc),
+            ))
+            logger.info("[%s] Chat cleared or deleted: sent /new for it", self.name)
+        except Exception as e:
+            logger.warning("[%s] Session reset failed: %s", self.name, e)
 
     async def _on_chat_event(self, ev: Dict[str, Any]) -> None:
         kind = str(ev.get("type") or "")
