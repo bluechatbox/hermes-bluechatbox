@@ -23,7 +23,7 @@ provides_tools:
   - bluechatbox_new_chat
 requires_hermes: ">=0.19.0"
 python_dependencies:
-  - "bluechatbox-mls>=0.1.1,<0.2"
+  - "bluechatbox-mls>=0.1.2,<0.2"
 homepage: https://bluechatbox.com/guides/ai-agent-inbox
 optional_env:
   - name: BLUECHATBOX_ALLOWED_USERS
