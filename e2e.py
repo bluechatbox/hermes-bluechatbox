@@ -417,6 +417,25 @@ class E2e:
                 self._synced.pop(main, None)
                 gens[main] = gen
         last = self._synced.get(main) or {"commits": 0.0, "roster": 0.0}
+        for attempt in range(2):
+            if not await self._join_or_create(main, on):
+                return False
+            if force or now - last["commits"] > 3 or attempt:
+                if not await self._apply_commits(main):
+                    continue  # our own group clashed with the real one: dropped, join from the welcome
+                last["commits"] = now
+            break
+        else:
+            return False
+        if on and (force or now - last["roster"] > 60):
+            await self._reconcile(main)
+            last["roster"] = now
+        self._synced[main] = last
+        return True
+
+    async def _join_or_create(self, main: str, on: bool) -> bool:
+        """In the group: joined from a waiting welcome, or created by us if nobody has yet."""
+        d, g = self._device, _gid(main)
         if not d.has_group(g):
             r = await self._e2e("welcomes", {"device_id": self._st["device_id"]})
             for w in (r if isinstance(r, list) else (r or {}).get("welcomes") or []):
@@ -438,27 +457,45 @@ class E2e:
                 return False  # someone else made it: we wait to be added
             d.create_group(g)
             self._st["joined"][main] = 0
-        if force or now - last["commits"] > 3:
-            await self._apply_commits(main)
-            last["commits"] = now
-        if on and (force or now - last["roster"] > 60):
-            await self._reconcile(main)
-            last["roster"] = now
-        self._synced[main] = last
+            self._st.setdefault("created", {})[main] = True
         return True
 
-    async def _apply_commits(self, main: str) -> None:
+    def _drop_own_group(self, main: str) -> bool:
+        """A group we created ourselves that another member's group won over (both started it at
+        once, right after the owner switched encryption on): drop ours. True if dropped."""
+        created = self._st.setdefault("created", {})
+        d, g = self._device, _gid(main)
+        # Also a group we made at epoch 0 and never moved on from (state saved before this rule existed).
+        fresh_own = self._st["joined"].get(main) == 0 and d.has_group(g) and int(d.epoch(g)) == 0
+        if not created.get(main) and not fresh_own:
+            return False
+        if d.has_group(g):
+            d.delete_group(g)
+        created.pop(main, None)
+        self._st["joined"].pop(main, None)
+        logger.info("bluechatbox e2e: the owner's app started the encrypted chat at the same time; joining theirs")
+        return True
+
+    async def _apply_commits(self, main: str) -> bool:
+        """Commits we missed, in order. False if our own group turned out not to be the real one
+        (it was dropped; the caller joins from the welcome)."""
         d, g = self._device, _gid(main)
         while True:
             r = await self._e2e("commits_since", {"chat_id": main, "from_epoch": int(d.epoch(g))})
             commits = r if isinstance(r, list) else (r or {}).get("commits") or []
             if not commits:
-                return
+                return True
             for c in commits:
                 if int(c["epoch"]) == int(d.epoch(g)):
-                    d.process(g, _unb64(c["commit"]))
+                    try:
+                        d.process(g, _unb64(c["commit"]))
+                    except Exception:
+                        if self._drop_own_group(main):
+                            return False
+                        raise
+                    self._st.setdefault("created", {}).pop(main, None)  # someone else's commit applied: it's the real group
             if len(commits) < 500:
-                return
+                return True
 
     async def _reconcile(self, main: str) -> None:
         d, g = self._device, _gid(main)
@@ -498,6 +535,7 @@ class E2e:
             try:
                 await self._e2e("submit_commit", args)
                 d.apply_pending_commit(g)
+                self._st.setdefault("created", {}).pop(main, None)
                 logger.info("bluechatbox e2e: %d device(s) added, %d removed", len(adds), len(gone))
                 if adds and self.on_devices_added:
                     try:
@@ -509,7 +547,8 @@ class E2e:
                 d.clear_pending_commit(g)
                 if "mls_epoch_conflict" not in str(e):
                     raise
-                await self._apply_commits(main)  # someone else committed first: take theirs, try again
+                if not await self._apply_commits(main):  # someone else committed first: take theirs, try again
+                    return  # our own group lost: dropped; the next sync joins from the welcome
 
     # -- messages -------------------------------------------------------------
 

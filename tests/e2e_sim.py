@@ -47,7 +47,11 @@ class Server:
             for w in g["welcomes"]:
                 if w["id"] == a["id"]: w["acked"] = True
             return {}
-        if act == "epoch": return {"epoch": g["epoch"]}
+        if act == "epoch":
+            r = {"epoch": g["epoch"]}
+            if getattr(self, "after_epoch", None):  # the owner's app commits right after we looked
+                f, self.after_epoch = self.after_epoch, None; f()
+            return r
         if act == "commits_since": return {"commits": [c for c in g["commits"] if c["epoch"] >= a["from_epoch"]]}
         if act == "submit_commit":
             if a["epoch"] != g["epoch"]: raise Exception("mls_epoch_conflict")
@@ -215,6 +219,25 @@ async def main():
     ok(await e2.prepare_resync(), "joins the restarted group (new generation)")
     await c.call("send_message", {"chat_id": MAIN, "content": "encrypted again"})
     ok(owner.read(srv.messages[-1])["text"] == "encrypted again", "encrypts for the new group")
+
+    # race: right after the switch the agent finds no group and starts its own, while the owner's app
+    # creates the real one and adds the agent (its commit lands first)
+    owner.turn_off(); await e2.prepare_resync()
+    g = srv.group; g.update(on=True, epoch=0, commits=[], welcomes=[], generation=g["generation"] + 1)
+    def owner_wins():
+        owner.d = bcb_mls.Device(f"{OWNER}/{owner.dev_id}".encode())
+        owner.d.create_group(MAIN.encode())
+        dev = next(iter(srv.devices[AGENT]))
+        cm = owner.d.change_members(MAIN.encode(), [unb64(srv.devices[AGENT][dev].pop(0))], [])
+        srv.e2e(OWNER, {"action": "submit_commit", "epoch": 0, "commit": b64(cm.commit), "welcomes": [{"device_id": dev, "welcome": b64(cm.welcome)}]})
+        owner.d.apply_pending_commit(MAIN.encode())
+    srv.after_epoch = owner_wins
+    await e2.prepare_resync()
+    owner.send(MAIN, "after the race")
+    r = await c.call("read_messages", {"chat_id": MAIN})
+    ok(r["messages"][-1]["content"] == "after the race", "drops its own group and joins the owner's (race after the switch)")
+    await c.call("send_message", {"chat_id": MAIN, "content": "reply after race"})
+    ok(owner.read(srv.messages[-1])["text"] == "reply after race", "the owner reads its reply after the race")
 
     # lock: a second process doesn't take the state
     e3 = e2e.E2e(c, state, tmp / "e2e", lambda s: None)
