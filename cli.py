@@ -138,7 +138,7 @@ async def _connect(args: argparse.Namespace) -> int:
         try:
             await client.call("send_message", {
                 "chat_id": state["owner_chat_id"],
-                "content": "Hi! I'm your Hermes agent, now connected to BlueChatBox. Say hello.",
+                "content": "Hi! I'm your Hermes agent, now connected to BlueChatBox. What can I help you with?",
             })
         except BcbError:
             pass
