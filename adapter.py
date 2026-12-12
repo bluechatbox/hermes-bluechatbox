@@ -50,6 +50,7 @@ from .client import (
     state_dir,
 )
 from . import sidechats
+from . import e2e as e2e_mod
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +262,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._side_task: Optional[asyncio.Task] = None
         self._tasks_on = False  # whoami.features.long_tasks
         self._tracks: Dict[str, Dict[str, Any]] = {}  # inbound message id -> its turn (and task card)
+        self._e2e: Optional[e2e_mod.E2e] = None  # end-to-end encryption, when the owner's account has it
+        self._resync_busy = False
+        self._resynced: set = set()  # chat|since switches already handled
         self._last_out: Dict[str, float] = {}  # chat -> when the agent last posted there
         self._activity: Dict[str, str] = {}  # chat -> latest thing the agent did there (a task card's step)
 
@@ -296,6 +300,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         await self._set_capabilities()
         if self._side_on:
             await self._refresh_chats()
+        await self._start_e2e()
         self._cursor = {k: int(v) for k, v in (state.get("cursor") or {}).items()}
         if not self._cursor:
             await self._prime_cursor()
@@ -325,6 +330,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             except (asyncio.CancelledError, Exception):
                 pass
             self._poll_task = None
+        if self._e2e:
+            self._e2e.release()
+            self._e2e = None
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -335,6 +343,69 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             save_state(state)
         except OSError as e:
             logger.warning("[%s] Could not save state: %s", self.name, e)
+
+    # -- end-to-end encryption ----------------------------------------------
+
+    async def _start_e2e(self) -> None:
+        """Encryption with the owner (when their account has it and the MLS core is installed): it
+        encrypts and decrypts under BcbClient.call, so the rest of the adapter is unchanged."""
+        if not e2e_mod.available() or not self._client:
+            return
+        e = e2e_mod.E2e(self._client, self._state, state_dir() / "e2e", self._save)
+        e.on_devices_added = lambda: asyncio.ensure_future(self._resend_titles())
+        try:
+            if not await e.start():
+                return
+        except Exception as ex:
+            logger.warning("[%s] e2e: %s", self.name, ex)
+            return
+        self._e2e = e
+        self._client.e2e = e
+        self._schedule_resync()
+
+    def _schedule_resync(self, items: Any = None) -> None:
+        if self._e2e and not self._resync_busy:
+            asyncio.ensure_future(self._resync(items if isinstance(items, list) else None))
+
+    async def _resync(self, items: Optional[List[Dict[str, Any]]] = None) -> None:
+        """After the owner switches encryption on or off, send again what's still live in the new mode:
+        side-chat titles this agent can read and the cards of running tasks. The server keeps the mark
+        until resync_done, so this also happens after a restart."""
+        e = self._e2e
+        if not e or self._resync_busy:
+            return
+        self._resync_busy = True
+        try:
+            for it in items or await e.resync_pending():
+                key = f"{it.get('chat_id')}|{it.get('since') or ''}"
+                if key in self._resynced:
+                    continue
+                if not await e.prepare_resync():
+                    continue  # not in the new group yet: the owner's app adds us; tried again later
+                if self._side_on:
+                    await self._refresh_chats()
+                    await self._resend_titles()
+                for t in list(self._tracks.values()):
+                    if t.get("card") and not t.get("done") and not t.get("stopped"):
+                        await self._edit_card(t, "running", strict=True)
+                await e.resync_done(str(it.get("chat_id")), str(it["since"]) if it.get("since") else None)
+                self._resynced.add(key)
+                logger.info("[%s] Encryption switched %s; re-sent running tasks", self.name, "on" if it.get("on") else "off")
+        except Exception as ex:
+            logger.warning("[%s] e2e resync: %s", self.name, ex)
+        finally:
+            self._resync_busy = False
+
+    async def _resend_titles(self) -> None:
+        """Side-chat titles this agent can read, sent again in the current mode (a new owner device, or
+        the device that switched encryption, may not be able to read them)."""
+        for cid, c in list(self._chats.items()):
+            if c.get("is_main") or not c.get("title"):
+                continue
+            try:
+                await self._client.call("set_chat_title", {"chat_id": cid, "title": str(c["title"])[:60]})
+            except Exception as ex:
+                logger.debug("[%s] title re-send: %s", self.name, ex)
 
     # -- inbound ------------------------------------------------------------
 
@@ -368,6 +439,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 if isinstance(ra, int) and self._state is not None and ra != self._state.get("reactions_after"):
                     self._state["reactions_after"] = ra
                     self._save(self._state)
+                if (r or {}).get("e2e_resync"):
+                    self._schedule_resync((r or {}).get("e2e_resync"))
                 for ev in (r or {}).get("chat_events") or []:
                     try:
                         await self._on_chat_event(ev)
@@ -605,6 +678,19 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         mb = round(limit / 1048576)
         if a.get("bytes") and a["bytes"] > limit:
             return None, f"{name} is over {mb} MB"
+        if e2e_mod.E2e.is_file_link(a.get("url", "")):
+            if not self._e2e:
+                return None, f"{name} could not be opened"
+            try:
+                got = await self._e2e.file_for(a["url"], limit)
+            except Exception as e:
+                logger.debug("[%s] encrypted file: %s", self.name, e)
+                return None, f"{name} is over {mb} MB" if "too large" in str(e) else f"{name} could not be opened"
+            if not got:
+                return None, f"{name} could not be opened"
+            kind = "image" if a["kind"] == "image" else None
+            cached = cache_media_bytes(got["bytes"], filename=name, mime_type=got.get("mime") or a.get("mime") or "", default_kind=kind)
+            return (cached, "") if cached else (None, f"{name} could not be opened")
         if not is_allowed_attachment_url(a["url"], (self._state or {}).get("base_url") or DEFAULT_BASE):
             return None, f"{name} could not be downloaded"
         try:
@@ -1043,6 +1129,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 side["asks"].pop(mid, None)
         elif kind == "task.stop":
             await self._stop_task(str(ev.get("message_id") or ""), str(ev.get("task_id") or ""))
+        elif kind == "e2e.resync":
+            self._schedule_resync()
+            return
         elif kind == "chat.cleared" and cid:
             await self._end_session(cid)
         elif kind == "settings.changed":
@@ -1122,6 +1211,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 "task": self._task_payload(track, "running"),
             })
             track["card"] = _message_id(r)
+            if self._e2e and track["card"]:
+                self._e2e.note_chat(track["card"], track["chat"])
             track["sent"] = track["step"]
             while not track["done"] and track["card"]:
                 await asyncio.sleep(TASK_UPDATE_SECONDS)
@@ -1150,7 +1241,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             logger.debug("[%s] task title: %s", self.name, e)
             return None
 
-    async def _edit_card(self, track: Dict[str, Any], status: str) -> None:
+    async def _edit_card(self, track: Dict[str, Any], status: str, strict: bool = False) -> None:
         if not self._client or not track.get("card"):
             return
         try:
@@ -1159,6 +1250,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 "task": self._task_payload(track, status),
             })
         except Exception as e:
+            if strict:
+                raise
             logger.info("[%s] Task card update failed: %s", self.name, e)
 
     def _stopped_in(self, chat_id: str) -> bool:

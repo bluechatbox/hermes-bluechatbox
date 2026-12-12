@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 DEFAULT_BASE = "https://bluechatbox.com"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 # Send our own User-Agent: some default client signatures are refused by the BlueChatBox firewall.
 USER_AGENT = f"hermes-bluechatbox/{VERSION}"
 
@@ -185,6 +185,7 @@ class BcbClient:
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=False)
         self._refresh_lock = asyncio.Lock()
         self._rpc_id = 0
+        self.e2e = None  # e2e.E2e, set by the gateway adapter
 
     @property
     def base(self) -> str:
@@ -231,7 +232,15 @@ class BcbClient:
             return s["access_token"]
 
     async def call(self, name: str, args: Optional[Dict[str, Any]] = None, timeout: float = 60.0) -> Any:
-        """Call one MCP tool and return its structured result."""
+        """Call one MCP tool and return its structured result. While end-to-end encryption is on for
+        the owner's chats, e2e.E2e encrypts and decrypts here (see e2e.py)."""
+        e = self.e2e
+        if e is not None and e.active:
+            return await e.call(name, args or {}, timeout)
+        return await self.call_raw(name, args, timeout)
+
+    async def call_raw(self, name: str, args: Optional[Dict[str, Any]] = None, timeout: float = 60.0) -> Any:
+        """Call one MCP tool as is."""
         for attempt in (0, 1):
             token = await self._access_token(force=attempt == 1)
             self._rpc_id += 1

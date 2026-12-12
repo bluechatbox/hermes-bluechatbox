@@ -2,6 +2,8 @@
 
 Chat with your Hermes agent from the BlueChatBox app on iPhone, Android, Mac and the web.
 
+End-to-end encryption, built on MLS, the IETF standard used by modern secure messengers. Turn it on in Chat Info.
+
 Your agent gets its own BlueChatBox account. You approve it from your phone, and it becomes your
 contact: a 1-1 chat where you message it like a friend, with photos, files and voice notes in both
 directions. It can also message you first, for example with the results of a scheduled job.
@@ -80,6 +82,17 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
   get Hermes's progress messages: `hermes config set display.platforms.bluechatbox.tool_progress all`
   (or `verbose`); to keep just the plain dots: `... live_status off`.
 - Tested with Hermes v0.19.0 and v0.23.5.
+
+## End-to-end encryption
+
+When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running Hermes, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
+- **One switch for all your chats with your agent:** turning it on or off applies to the main chat and every side chat, including new ones.
+- **Encrypted:** message text, photos and files, buttons and task cards, and side-chat titles.
+- **Not hidden from the server:** who talks to whom and when, and how big messages and files are.
+- **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what Hermes sends to its model.
+- Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), from the [`bluechatbox-mls`](https://pypi.org/project/bluechatbox-mls/) package, which Hermes installs with the plugin. It's built and published by the open-source [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls) repository, and each file has a signed build attestation (`gh attestation verify <wheel> --repo bluechatbox/bluechatbox-mls`). It has builds for macOS (Apple silicon and Intel) and Linux (x86_64 and ARM). On other computers the plugin works as before, without encryption.
+- The plugin keeps its encryption keys in `~/.hermes/plugin-data/bluechatbox/e2e/` (readable only by you). Delete that folder and the agent becomes a new device; your app adds it back the next time you open the chat (older messages stay unreadable to it).
+- The gateway handles encryption. Cron jobs that send to an encrypted chat go through the gateway, so keep it running.
 
 ## Privacy and security
 

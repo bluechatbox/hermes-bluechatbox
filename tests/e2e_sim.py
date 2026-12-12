@@ -1,0 +1,225 @@
+"""Offline test of e2e.py against a stand-in BlueChatBox server and a simulated owner app.
+
+Run: python tests/e2e_sim.py   (needs bluechatbox-mls and cryptography installed)
+"""
+import asyncio, base64, hashlib, json, os, sys, tempfile, uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import importlib.util
+spec = importlib.util.spec_from_file_location("e2e", Path(__file__).resolve().parents[1] / "e2e.py")
+e2e = importlib.util.module_from_spec(spec); spec.loader.exec_module(e2e)
+import bcb_mls
+
+AGENT, OWNER, MAIN, SIDE = "agent-uid", "owner-uid", "main-chat", "side-chat"
+b64 = lambda b: base64.b64encode(bytes(b)).decode()
+unb64 = lambda s: base64.b64decode(s)
+ok_count = 0
+def ok(cond, label):
+    global ok_count
+    if not cond:
+        print("FAIL:", label); sys.exit(1)
+    ok_count += 1; print("ok:", label)
+
+class Server:
+    def __init__(self):
+        self.devices = {}      # user -> {device: [key packages]}
+        self.group = {"on": False, "epoch": 0, "generation": 0, "commits": [], "welcomes": [], "resync": None}
+        self.messages = []     # {id, chat_id, seq, content, e2e, e2e_files}
+        self.files = {}
+        self.titles = {}
+    def state(self, chat):
+        g = self.group
+        return {"available": True, "on": g["on"], "group_chat_id": MAIN, "epoch": g["epoch"], "generation": g["generation"]}
+    def e2e(self, user, a):
+        act, g = a["action"], self.group
+        if act == "state": return self.state(a["chat_id"])
+        if act == "devices": return {"devices": [{"device_id": d, "unused": len(k)} for d, k in self.devices.get(a["user_id"], {}).items()]}
+        if act == "publish_key_packages":
+            self.devices.setdefault(user, {}).setdefault(a["device_id"], []).extend(a["packages"]); return {"unused": 0}
+        if act == "forget_device": self.devices.get(user, {}).pop(a["device_id"], None); return {}
+        if act == "claim_key_package":
+            kps = self.devices[a["user_id"]][a["device_id"]]
+            if not kps: raise Exception("no key package")
+            return {"key_package": kps.pop(0)}
+        if act == "welcomes": return {"welcomes": [w for w in g["welcomes"] if w["device_id"] == a["device_id"] and not w.get("acked")]}
+        if act == "ack_welcome":
+            for w in g["welcomes"]:
+                if w["id"] == a["id"]: w["acked"] = True
+            return {}
+        if act == "epoch": return {"epoch": g["epoch"]}
+        if act == "commits_since": return {"commits": [c for c in g["commits"] if c["epoch"] >= a["from_epoch"]]}
+        if act == "submit_commit":
+            if a["epoch"] != g["epoch"]: raise Exception("mls_epoch_conflict")
+            g["commits"].append({"epoch": a["epoch"], "commit": a["commit"]}); g["epoch"] += 1
+            for w in a.get("welcomes") or []:
+                g["welcomes"].append({"id": str(uuid.uuid4()), "group_chat_id": MAIN, "device_id": w["device_id"], "welcome": w["welcome"], "epoch": a["epoch"]})
+            return {"epoch": g["epoch"]}
+        if act == "upload_file":
+            fid = str(uuid.uuid4()); self.files[fid] = unb64(a["data_base64"]); return {"file_id": fid}
+        if act == "file_url": return {"url": "https://x.supabase.co/storage/v1/" + a["file_id"]}
+        if act == "resync_pending":
+            r = g["resync"]; return {"chats": [r] if r else []}
+        if act == "resync_done":
+            if g["resync"] and g["resync"]["since"] == a.get("since"): g["resync"] = None; return {"cleared": True}
+            return {"cleared": False}
+        raise Exception("unknown e2e action " + act)
+    def post(self, user, a):
+        if self.group["on"] and not a.get("e2e"): raise Exception("This chat is end-to-end encrypted")
+        m = {"id": str(uuid.uuid4()), "chat_id": a["chat_id"], "seq": len(self.messages) + 1, "user": user,
+             "content": "🔒 Encrypted message" if a.get("e2e") else a.get("content"), "e2e": a.get("e2e"),
+             "e2e_files": (a.get("e2e") or {}).get("files") or []}
+        self.messages.append(m); return {"message": {"id": m["id"], "seq": m["seq"]}}
+
+class FakeClient:
+    def __init__(self, srv):
+        self.srv, self.e2e = srv, None
+        payload = base64.urlsafe_b64encode(json.dumps({"sub": AGENT}).encode()).decode().rstrip("=")
+        self.token = f"x.{payload}.y"
+    async def _access_token(self, force=False): return self.token
+    async def call(self, name, args=None, timeout=60.0):
+        if self.e2e is not None and self.e2e.active: return await self.e2e.call(name, args or {}, timeout)
+        return await self.call_raw(name, args, timeout)
+    async def call_raw(self, name, args=None, timeout=60.0):
+        args = dict(args or {}); s = self.srv
+        if name == "e2e": return s.e2e(AGENT, args)
+        if name == "send_message": return s.post(AGENT, args)
+        if name == "edit_message":
+            m = next(x for x in s.messages if x["id"] == args["message_id"])
+            if s.group["on"] and not args.get("e2e"): raise Exception("With e2e")
+            m["e2e"] = args.get("e2e"); m["content"] = "🔒 Encrypted message" if args.get("e2e") else args.get("content"); return {"edited": True}
+        if name == "read_messages": return {"messages": [dict(m) for m in s.messages if m["chat_id"] == args["chat_id"]]}
+        if name == "set_chat_title":
+            if s.group["on"] and not args.get("title_e2e"): raise Exception("its title must be too")
+            s.titles[args["chat_id"]] = args.get("title_e2e") or args.get("title"); return {"chat_id": args["chat_id"]}
+        if name == "list_owner_chats":
+            t = s.titles.get(SIDE)
+            return {"chats": [{"chat_id": SIDE, "is_main": False, **({"title": "", "title_e2e": t} if isinstance(t, dict) else {"title": t or ""})}]}
+        raise Exception("unknown tool " + name)
+
+class OwnerApp:
+    """The owner's phone: its own device in the group."""
+    def __init__(self, srv):
+        self.srv, self.dev_id = srv, "phone"
+        self.d = bcb_mls.Device(f"{OWNER}/{self.dev_id}".encode())
+        srv.devices.setdefault(OWNER, {})[self.dev_id] = [b64(self.d.key_package()) for _ in range(5)]
+    def turn_on(self):
+        g = self.srv.group
+        if g["epoch"] > 0:
+            g.update(epoch=0, commits=[], welcomes=[], generation=g["generation"] + 1)
+            self.d = bcb_mls.Device(f"{OWNER}/{self.dev_id}".encode())
+        g["on"] = True; g["resync"] = {"chat_id": MAIN, "on": True, "since": str(uuid.uuid4())}
+        self.d.create_group(MAIN.encode())
+        adds = []
+        for dev, kps in self.srv.devices.get(AGENT, {}).items():
+            adds.append((dev, unb64(kps.pop(0))))
+        c = self.d.change_members(MAIN.encode(), [k for _, k in adds], [])
+        self.srv.e2e(OWNER, {"action": "submit_commit", "epoch": 0, "commit": b64(c.commit),
+            "welcomes": [{"device_id": d, "welcome": b64(c.welcome)} for d, _ in adds]})
+        self.d.apply_pending_commit(MAIN.encode())
+    def turn_off(self):
+        g = self.srv.group; g["on"] = False; g["resync"] = {"chat_id": MAIN, "on": False, "since": str(uuid.uuid4())}
+    def catch_up(self):
+        g = self.srv.group; gid = MAIN.encode()
+        for c in g["commits"]:
+            if c["epoch"] == self.d.epoch(gid): self.d.process(gid, unb64(c["commit"]))
+    def send(self, chat, text, **extra):
+        self.catch_up(); gid = MAIN.encode()
+        msg = b64(self.d.encrypt(gid, json.dumps({"chat_id": chat, "text": text, **extra}).encode()))
+        return self.srv.post(OWNER, {"chat_id": chat, "e2e": {"v": 2, "epoch": self.d.epoch(gid), "msg": msg, **({"files": extra.get("_files")} if extra.get("_files") else {})}})
+    def read(self, m):
+        self.catch_up(); r = self.d.process(MAIN.encode(), unb64(m["e2e"]["msg"])); return json.loads(bytes(r.plaintext))
+
+async def main():
+    tmp = Path(tempfile.mkdtemp())
+    srv = Server(); owner = OwnerApp(srv); c = FakeClient(srv)
+    state = {"owner_chat_id": MAIN, "owner_user_id": OWNER}
+    e = e2e.E2e(c, state, tmp / "e2e", lambda s: None); c.e2e = e
+    ok(await e.start(), "starts when the owner's account has the feature")
+    ok(len(srv.devices[AGENT]) == 1 and len(next(iter(srv.devices[AGENT].values()))) >= 20, "registers one device with key packages")
+    ok(state.get("e2e_device"), "remembers its device id")
+    r = await c.call("send_message", {"chat_id": MAIN, "content": "plain hello"})
+    ok(srv.messages[-1]["content"] == "plain hello" and not srv.messages[-1]["e2e"], "sends plain while encryption is off")
+
+    owner.turn_on()
+    ok(await e.prepare_resync(), "joins the owner's new group from the welcome")
+    pend = await e.resync_pending(); ok(len(pend) == 1, "sees the switch mark")
+    ok(await e.resync_done(MAIN, pend[0]["since"]), "clears the mark")
+
+    owner.send(MAIN, "secret from owner")
+    r = await c.call("read_messages", {"chat_id": MAIN})
+    ok(r["messages"][-1]["content"] == "secret from owner", "decrypts the owner's message")
+
+    r = await c.call("send_message", {"chat_id": MAIN, "content": "secret reply", "buttons": [{"label": "Yes", "reply": "yes"}]})
+    m = srv.messages[-1]
+    ok(m["e2e"] and m["content"] == "🔒 Encrypted message", "the server only sees the placeholder")
+    ok(m["e2e"].get("buttons_meta") == {"count": 1}, "buttons count in the clear, labels inside")
+    body = owner.read(m); ok(body["text"] == "secret reply" and body["buttons"][0]["label"] == "Yes", "the owner decrypts the agent's reply")
+
+    await c.call("edit_message", {"message_id": m["id"], "content": "secret reply (edited)", "task": {"id": "t1", "status": "done"}})
+    body = owner.read(m); ok(body["text"] == "secret reply (edited)" and body["task"]["status"] == "done", "edits are encrypted, task inside")
+
+    # files out
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + (40).to_bytes(4, "big") + (30).to_bytes(4, "big") + b"rest"
+    await c.call("send_file", {"chat_id": MAIN, "data_base64": b64(png), "filename": "pic.png", "caption": "a pic"})
+    m = srv.messages[-1]; body = owner.read(m); a = body["attachments"][0]
+    ok(m["e2e_files"] == [a["id"]] and a["width"] == 40 and a["height"] == 30, "file sent encrypted, with size and dimensions")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    ok(AESGCM(unb64(a["key"])).decrypt(unb64(a["nonce"]), srv.files[a["id"]], None) == png, "the owner can open the file")
+
+    # files in
+    key, nonce = os.urandom(32), os.urandom(12); data = b"hello file"
+    sealed = AESGCM(key).encrypt(nonce, data, None); fid = "f-in"; srv.files[fid] = sealed
+    att = {"id": fid, "kind": "file", "name": "notes.txt", "mime": "text/plain", "size": len(data), "key": b64(key), "nonce": b64(nonce), "sha256": b64(hashlib.sha256(sealed).digest())}
+    owner.send(MAIN, "", attachments=[att], _files=[fid])
+    r = await c.call("read_messages", {"chat_id": MAIN}); content = r["messages"][-1]["content"]
+    ok("[file:notes.txt|10|text/plain](https://bluechatbox.com/e2e-file/" in content, "an incoming file becomes the usual token")
+    url = content[content.index("(") + 1: content.index(")")]
+    class Resp:
+        status_code = 200; content = sealed
+    class FakeHttp:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def get(self, u): return Resp()
+    import httpx; real = httpx.AsyncClient; httpx.AsyncClient = FakeHttp
+    try:
+        got = await e.file_for(url, 10_000_000)
+    finally:
+        httpx.AsyncClient = real
+    ok(got["bytes"] == data, "the incoming file is fetched and decrypted")
+    stray = dict(att, id="not-tied"); owner.send(MAIN, "", attachments=[stray], _files=[])
+    r = await c.call("read_messages", {"chat_id": MAIN})
+    ok("e2e-file" not in r["messages"][-1]["content"], "a file the server didn't tie to the message is ignored")
+
+    # titles
+    await c.call("set_chat_title", {"chat_id": SIDE, "title": "Japan trip"})
+    ok(isinstance(srv.titles[SIDE], dict), "side-chat title sent encrypted while on")
+    r = await c.call("list_owner_chats", {})
+    ok(r["chats"][0]["title"] == "Japan trip", "titles come back decrypted")
+
+    # a new agent install can't read old messages; a restart can
+    e.release()
+    e2 = e2e.E2e(c, state, tmp / "e2e", lambda s: None); c.e2e = e2
+    ok(await e2.start(), "restarts from its saved state")
+    owner.send(MAIN, "after restart")
+    r = await c.call("read_messages", {"chat_id": MAIN})
+    ok(r["messages"][-1]["content"] == "after restart", "decrypts after a restart")
+
+    # off: plain again; on again: a new generation
+    owner.turn_off()
+    await e2.prepare_resync()
+    await c.call("send_message", {"chat_id": MAIN, "content": "plain again"})
+    ok(srv.messages[-1]["content"] == "plain again", "plain again after the owner turns it off")
+    owner.turn_on()
+    ok(await e2.prepare_resync(), "joins the restarted group (new generation)")
+    await c.call("send_message", {"chat_id": MAIN, "content": "encrypted again"})
+    ok(owner.read(srv.messages[-1])["text"] == "encrypted again", "encrypts for the new group")
+
+    # lock: a second process doesn't take the state
+    e3 = e2e.E2e(c, state, tmp / "e2e", lambda s: None)
+    open(tmp / "e2e" / "lock", "w").write(str(os.getppid()))
+    ok(not await e3.start(), "a second process doesn't touch the encryption state")
+    print(f"\nAll {ok_count} checks passed.")
+
+asyncio.run(main())
