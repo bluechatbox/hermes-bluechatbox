@@ -971,19 +971,24 @@ class E2e:
                 self._save()
 
     async def _on_for_send(self, chat_id: str) -> bool:
-        """On or off for a send. If the server can't say, the last confirmed answer; if there's none, refuse.
-        When it was on, the encrypted send that follows needs the server too, so it fails rather than going out plain."""
+        """On or off for a send, always asked fresh (a cached "off" must not let anything go out plain right
+        after the owner switches on). If the server can't say: an old "on" leads to the encrypted path, which
+        needs the server too, so it fails; an old "off" is never leave to send plain, so it's refused."""
         try:
-            return bool((await self.chat_state(chat_id)).get("on"))
+            return bool((await self.chat_state(chat_id, fresh=True)).get("on"))
         except Exception as e:
             last = self._known_on.get(chat_id)
             if last is None:
                 last = (self._st.get("on") or {}).get(chat_id)
-            if last is None:
-                raise RuntimeError(
-                    f"Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. ({e})"
-                ) from e
-            return bool(last)
+            if last is True:
+                return True
+            raise RuntimeError(
+                f"Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. ({e})"
+            ) from e
+
+    def forget(self) -> None:
+        """Drop every remembered on/off (on each switch event), so the next send asks the server."""
+        self._states.clear()
 
     async def _pair_on(self) -> bool:
         if not self.owner_chat:
@@ -1027,14 +1032,14 @@ class E2e:
             return await self.c.call_raw(tool, args, timeout=timeout)
         chat = str(args.get("chat_id") or self.owner_chat)  # edits, new side chats, jobs: the owner's switch
         try:
-            on: Optional[bool] = bool((await self.chat_state(chat)).get("on"))
+            on: Optional[bool] = bool((await self.chat_state(chat, fresh=True)).get("on"))
         except Exception as e:
             on = self._known_on.get(chat)
             if on is None:
                 on = (self._st.get("on") or {}).get(chat)
             if on is None:
                 on = _saved_on(self.dir, chat)
-            if on is None:
+            if on is not True:
                 raise RuntimeError(
                     f"Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. ({e})"
                 ) from e
@@ -1054,16 +1059,28 @@ class E2e:
             if await self._on_for_send(args["chat_id"]):
                 return await enc(args, timeout)
             try:
-                return await c.call_raw(tool, args, timeout=timeout)
+                r = await c.call_raw(tool, args, timeout=timeout)
+                mid = _message_id(r)
+                if mid:  # so a later edit knows which chat it's in
+                    self._sent_chat[mid] = str(args["chat_id"])
+                return r
             except Exception as e:
-                if not self._refused(e):  # switched on in the last 30 s
+                if not self._refused(e):  # switched on between the check and the send
                     raise
                 self._states.pop(args["chat_id"], None)
                 return await enc(args, timeout)
         if tool == "edit_message" and args.get("message_id") and not args.get("e2e"):
             mid = str(args["message_id"])
             chat = self._sent_chat.get(mid) or next((v["chat_id"] for k, v in self._plain.items() if k.startswith(f"{mid}:")), None)
-            if chat and await self._on_for_send(chat):
+            if not chat:
+                # Which chat isn't known (a message from before a restart): one switch covers every chat with
+                # the agent, so the owner's answer decides; while it's on, the edit is refused.
+                if await self._pair_on():
+                    raise RuntimeError(
+                        "Couldn't tell which chat this message is in while end-to-end encryption is on, so the edit wasn't sent."
+                    )
+                return await c.call_raw(tool, args, timeout=timeout)
+            if await self._on_for_send(chat):
                 return await self._edit_encrypted(chat, args, timeout)
             return await c.call_raw(tool, args, timeout=timeout)
         if tool == "new_chat":

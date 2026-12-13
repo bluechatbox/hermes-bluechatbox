@@ -70,6 +70,7 @@ class Server:
             return {"cleared": False}
         raise Exception("unknown e2e action " + act)
     def post(self, user, a):
+        if not a.get("e2e"): self.__dict__.setdefault("plain_seen", []).append(str(a.get("content")))  # every plain request
         if self.group["on"] and not a.get("e2e"): raise Exception("This chat is end-to-end encrypted")
         m = {"id": str(uuid.uuid4()), "chat_id": a["chat_id"], "seq": len(self.messages) + 1, "user": user,
              "content": "🔒 Encrypted message" if a.get("e2e") else a.get("content"), "e2e": a.get("e2e"),
@@ -290,6 +291,24 @@ async def main():
         ok("Couldn't check" in str(x) and len(srv.messages) == n, "state unreachable, never seen: refused, nothing sent")
     srv.state_fail = False
     ok((e2._st.get("on") or {}).get(MAIN) is True, "the last confirmed state is saved")
+
+    # right after the owner switches on (ClawScan on 0.7.3): no cached "off" lets a message go out plain,
+    # and an old "off" is never leave to send plain when the server can't be asked
+    srv.group["on"] = False
+    await c.call("send_message", {"chat_id": MAIN, "content": "plain while off (stale)"})
+    ok(srv.messages[-1]["content"] == "plain while off (stale)", "off: plain")
+    srv.group["on"] = True  # switched on; no event yet
+    await c.call("send_message", {"chat_id": MAIN, "content": "secret right after on"})
+    ok(srv.messages[-1]["e2e"] and "secret right after on" not in srv.plain_seen, "switched on seconds ago: sent encrypted, no plain request reached the server")
+    srv.group["on"] = False
+    await c.call("send_message", {"chat_id": MAIN, "content": "plain again (stale)"})
+    srv.state_fail = True
+    try:
+        await c.call("send_message", {"chat_id": MAIN, "content": "secret, silent, last off"}); ok(False, "last off: refused")
+    except Exception as x:
+        ok("Couldn't check" in str(x) and "secret, silent, last off" not in srv.plain_seen, "server silent, last seen off: refused, nothing sent")
+    srv.state_fail = False; srv.group["on"] = True
+    await c.call("send_message", {"chat_id": MAIN, "content": "encrypted again (stale)"})
 
     # lock: a second process doesn't take the state; until it can, the guard refuses encrypted sends
     lockp = tmp / "e2e" / "lock"; old_lock = lockp.read_text() if lockp.exists() else None

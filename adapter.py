@@ -370,6 +370,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._schedule_resync()
 
     def _schedule_resync(self, items: Any = None) -> None:
+        if self._client and self._client.e2e:  # a switch happened: the next send asks the server
+            self._client.e2e.forget()
         if self._e2e and not self._resync_busy:
             asyncio.ensure_future(self._resync(items if isinstance(items, list) else None))
 
