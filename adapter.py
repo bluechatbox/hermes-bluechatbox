@@ -349,10 +349,17 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     async def _start_e2e(self) -> None:
         """Encryption with the owner (when their account has it and the MLS core is installed): it
         encrypts and decrypts under BcbClient.call, so the rest of the adapter is unchanged."""
-        if not e2e_mod.available() or not self._client:
+        if not self._client:
             return
         e = e2e_mod.E2e(self._client, self._state, state_dir() / "e2e", self._save)
         e.on_devices_added = lambda: asyncio.ensure_future(self._resend_titles())
+
+        def ready() -> None:  # encryption became ready later (E2e retries in the background)
+            self._e2e = e
+            self._schedule_resync()
+
+        e.on_ready = ready
+        self._client.e2e = e  # the guard is in from the start, whether or not encryption starts
         try:
             if not await e.start():
                 return
@@ -360,7 +367,6 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             logger.warning("[%s] e2e: %s", self.name, ex)
             return
         self._e2e = e
-        self._client.e2e = e
         self._schedule_resync()
 
     def _schedule_resync(self, items: Any = None) -> None:

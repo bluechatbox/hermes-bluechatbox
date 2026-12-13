@@ -44,6 +44,55 @@ MAX_FILE = 20 * 1024 * 1024  # the MCP upload_file limit
 FILE_LINK = "https://bluechatbox.com/e2e-file/"
 
 
+# Tools that send something to a chat: refused before encryption is ready if the chat is encrypted.
+_SENDS = {"send_message", "send_file", "edit_message", "new_chat", "set_chat_title", "create_poll", "report_scheduled_jobs"}
+
+# Test stand-in for the SSRF-safe HTTP client (production uses Hermes's utils.url_safety).
+_NET: Dict[str, Any] = {}
+
+
+def _check_link(url: str) -> None:
+    u = urlparse(url)
+    if u.scheme != "https":
+        raise ValueError("Only https links can be fetched")
+    if u.username or u.password:
+        raise ValueError("Links with a user name or password can't be fetched")
+    if u.port not in (None, 443):
+        raise ValueError("Only links on the standard https port can be fetched")
+
+
+async def _safe_client(url: str, **kw: Any) -> Any:
+    """An httpx client that checks every connection and redirect against private, loopback, link-local
+    and other internal addresses (Hermes's own SSRF guard), after checking the link itself."""
+    _check_link(url)
+    if _NET.get("client"):
+        return _NET["client"](**kw)
+    try:
+        from utils.url_safety import async_is_safe_url, create_ssrf_safe_async_client, redirect_target_from_response
+    except ImportError:
+        raise ValueError("This Hermes version can't fetch links safely; update Hermes, or send the file's data instead of a link")
+    if not await async_is_safe_url(url):
+        raise ValueError("Blocked link to a private or internal address")
+
+    async def recheck(response: Any) -> None:
+        target = redirect_target_from_response(response)
+        if target:
+            _check_link(target)
+            if not await async_is_safe_url(target):
+                raise ValueError("Blocked redirect to a private or internal address")
+
+    return create_ssrf_safe_async_client(event_hooks={"response": [recheck]}, **kw)
+
+
+def _saved_on(folder: Path, chat: str) -> Optional[bool]:
+    """The last on/off this install confirmed for a chat, from its saved state (no lock needed to read)."""
+    try:
+        v = (json.loads((folder / "state.json").read_text()).get("on") or {}).get(chat)
+        return v if isinstance(v, bool) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def available() -> bool:
     """True when the MLS core can be loaded on this computer."""
     return _mls is not None
@@ -177,6 +226,9 @@ class E2e:
         self.on_change: Optional[Callable[[bool], Any]] = None
         self.on_devices_added: Optional[Callable[[], Any]] = None
         self._ticker: Optional[asyncio.Task] = None
+        self._retry: Optional[asyncio.Task] = None
+        self.retry_s = 60.0
+        self.on_ready: Optional[Callable[[], Any]] = None
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -209,8 +261,9 @@ class E2e:
         return False
 
     def release(self) -> None:
-        if self._ticker:
-            self._ticker.cancel()
+        for t in (self._ticker, self._retry):
+            if t:
+                t.cancel()
         p = self.dir / "lock"
         try:
             if p.read_text().strip() == str(os.getpid()):
@@ -221,26 +274,50 @@ class E2e:
     async def start(self) -> bool:
         """Call once when the gateway starts. Turns encryption handling on if the owner's account has
         the feature and registers this install as a device, so the owner can switch encryption on."""
+        # Until this returns True, sends to an encrypted chat are refused (E2e.call → _not_ready).
         if _mls is None or not self.owner_chat:
             return False
+        if await self._try_start():
+            return True
+        # Not ready (server not answering, not offered to this account yet, another process holding the
+        # state, a failed setup step): keep trying in the background.
+        self._retry = asyncio.get_running_loop().create_task(self._retry_start())
+        return False
+
+    async def _retry_start(self) -> None:
+        while not self.active:
+            await asyncio.sleep(self.retry_s)
+            try:
+                if await self._try_start() and self.on_ready:
+                    self.on_ready()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("bluechatbox e2e: %s", e)
+
+    async def _try_start(self) -> bool:
         try:
             s = await self.chat_state(self.owner_chat, fresh=True)
-        except Exception as e:  # an older server
+        except Exception as e:
             logger.warning("bluechatbox e2e: %s", e)
             return False
         if not s.get("available"):
             return False
         if not self._take_lock():
-            logger.warning("bluechatbox e2e: another Hermes process holds the encryption state; this one won't encrypt")
+            logger.warning("bluechatbox e2e: another Hermes process holds the encryption state; encrypted chats can't be sent to from this one")
             return False
-        async with self._lock:
-            try:
-                await self._load()
-                await self._register()
-                if s.get("on") and s.get("group_chat_id"):
-                    await self._sync(s["group_chat_id"], True, True)
-            finally:
-                self._save()
+        try:
+            async with self._lock:
+                try:
+                    await self._load()
+                    await self._register()
+                    if s.get("on") and s.get("group_chat_id"):
+                        await self._sync(s["group_chat_id"], True, True)
+                finally:
+                    self._save()
+        except Exception as e:
+            logger.warning("bluechatbox e2e: setup failed, trying again soon: %s", e)
+            return False
         self.active = True
         logger.info("bluechatbox: end-to-end encryption ready (%s for your chat)", "on" if s.get("on") else "off")
         self._ticker = asyncio.get_running_loop().create_task(self._tick())
@@ -726,9 +803,7 @@ class E2e:
         u = urlparse(link)
         if u.scheme != "https" or not (u.hostname or "").endswith(".supabase.co"):
             raise ValueError("unexpected file link")
-        import httpx
-
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as http:
+        async with await _safe_client(link, timeout=60.0, follow_redirects=False) as http:
             sealed = await _read_bounded(http, link, max_bytes + 16, lambda code: f"download {code}", "too large")
         if base64.b64encode(hashlib.sha256(sealed).digest()).decode() != re.sub(r"\s+", "", a["sha256"]):
             raise ValueError("checksum mismatch")
@@ -786,11 +861,9 @@ class E2e:
             u = urlparse(str(args.get("url") or ""))
             if u.scheme != "https":
                 raise ValueError("Only https links can be sent")
-            import httpx
-
             too_big = "The file is over 20 MB; encrypted chats take up to 20 MB per file"
             headers: Dict[str, str] = {}
-            async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as http:
+            async with await _safe_client(str(args["url"]), timeout=60.0, follow_redirects=True, max_redirects=3) as http:
                 data = await _read_bounded(
                     http, str(args["url"]), MAX_FILE - 16, lambda code: f"Couldn't download the file ({code})", too_big, headers
                 )
@@ -947,8 +1020,34 @@ class E2e:
     def _refused(e: Exception) -> bool:
         return bool(re.search(r"end-to-end encrypted", str(e), re.I))
 
+    async def _not_ready(self, tool: str, args: Dict[str, Any], timeout: float) -> Any:
+        """Before encryption is ready: anything sent to a chat that's encrypted (by the server's answer, or
+        by the last answer saved here when the server can't say) is refused instead of going out plain."""
+        if tool not in _SENDS or not self.owner_chat or args.get("e2e") or args.get("title_e2e"):
+            return await self.c.call_raw(tool, args, timeout=timeout)
+        chat = str(args.get("chat_id") or self.owner_chat)  # edits, new side chats, jobs: the owner's switch
+        try:
+            on: Optional[bool] = bool((await self.chat_state(chat)).get("on"))
+        except Exception as e:
+            on = self._known_on.get(chat)
+            if on is None:
+                on = (self._st.get("on") or {}).get(chat)
+            if on is None:
+                on = _saved_on(self.dir, chat)
+            if on is None:
+                raise RuntimeError(
+                    f"Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. ({e})"
+                ) from e
+        if on:
+            raise RuntimeError(
+                "This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute."
+            )
+        return await self.c.call_raw(tool, args, timeout=timeout)
+
     async def call(self, tool: str, args: Dict[str, Any], timeout: float) -> Any:
-        """Every MCP tool call goes through here while encryption handling is active."""
+        """Every MCP tool call goes through here (before encryption is ready, through _not_ready)."""
+        if not self.active:
+            return await self._not_ready(tool, args, timeout)
         c = self.c
         if tool in ("send_message", "send_file") and args.get("chat_id") and not args.get("e2e"):
             enc = self._send_encrypted if tool == "send_message" else self._send_file_encrypted

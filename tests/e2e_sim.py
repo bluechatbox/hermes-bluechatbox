@@ -83,7 +83,7 @@ class FakeClient:
         self.token = f"x.{payload}.y"
     async def _access_token(self, force=False): return self.token
     async def call(self, name, args=None, timeout=60.0):
-        if self.e2e is not None and self.e2e.active: return await self.e2e.call(name, args or {}, timeout)
+        if self.e2e is not None: return await self.e2e.call(name, args or {}, timeout)
         return await self.call_raw(name, args, timeout)
     async def call_raw(self, name, args=None, timeout=60.0):
         args = dict(args or {}); s = self.srv
@@ -191,12 +191,13 @@ async def main():
             d = body["data"]
             for i in range(0, len(d), 65536):
                 body["read"] = i + 65536; yield d[i:i + 65536]
+    http_calls = []
     class FakeHttp:
-        def __init__(self, *a, **k): pass
+        def __init__(self, *a, **k): http_calls.append(k)
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
         def stream(self, method, u): return Resp()
-    import httpx; real = httpx.AsyncClient; httpx.AsyncClient = FakeHttp
+    e2e._NET["client"] = FakeHttp  # stand-in for Hermes's SSRF-safe client
     try:
         got = await e.file_for(url, 10_000_000)
         ok(got["bytes"] == data, "the incoming file is fetched and decrypted")
@@ -213,7 +214,19 @@ async def main():
             ok("too large" in str(x) and body["read"] == 0, "a too-large Content-Length is refused before reading")
         body.update(data=sealed, length=None)
     finally:
-        httpx.AsyncClient = real
+        pass
+    ok(http_calls and all(k.get("follow_redirects") is False for k in http_calls), "storage links: fetched with no redirects")
+    # a file sent by link goes through the safe client; bad links never get that far
+    n_calls, n_msgs = len(http_calls), len(srv.messages)
+    body.update(data=b"hello from a link", length=None)
+    await c.call("send_file", {"chat_id": MAIN, "url": "https://example.org/hello.txt"})
+    ok(len(http_calls) == n_calls + 1 and http_calls[-1].get("max_redirects") == 3 and srv.messages[-1]["e2e"] and owner.read(srv.messages[-1])["attachments"], "a file by link: fetched through the safe client (3 checked redirects), sent encrypted")
+    for bad, what in [("http://example.org/a", "plain http"), ("https://u:p@example.org/a", "a user name in the link"), ("https://example.org:8443/a", "a non-standard port")]:
+        try:
+            await c.call("send_file", {"chat_id": MAIN, "url": bad}); ok(False, what)
+        except Exception:
+            ok(len(http_calls) == n_calls + 1 and len(srv.messages) == n_msgs + 1, f"refused before any request: {what}")
+    body.update(data=sealed, length=None)
     stray = dict(att, id="not-tied"); owner.send(MAIN, "", attachments=[stray], _files=[])
     r = await c.call("read_messages", {"chat_id": MAIN})
     ok("e2e-file" not in r["messages"][-1]["content"], "a file the server didn't tie to the message is ignored")
@@ -278,10 +291,45 @@ async def main():
     srv.state_fail = False
     ok((e2._st.get("on") or {}).get(MAIN) is True, "the last confirmed state is saved")
 
-    # lock: a second process doesn't take the state
-    e3 = e2e.E2e(c, state, tmp / "e2e", lambda s: None)
-    open(tmp / "e2e" / "lock", "w").write(str(os.getppid()))
-    ok(not await e3.start(), "a second process doesn't touch the encryption state")
+    # lock: a second process doesn't take the state; until it can, the guard refuses encrypted sends
+    lockp = tmp / "e2e" / "lock"; old_lock = lockp.read_text() if lockp.exists() else None
+    e3 = e2e.E2e(c, state, tmp / "e2e", lambda s: None); e3.retry_s = 0.05
+    readied = []; e3.on_ready = lambda: readied.append(1)
+    lockp.write_text(str(os.getppid()))
+    c.e2e = e3
+    ok(not await e3.start() and not e3.active, "a second process doesn't touch the encryption state")
+    n = len(srv.messages)
+    try:
+        await c.call("send_message", {"chat_id": MAIN, "content": "secret before ready"}); ok(False, "not ready: refused")
+    except Exception as x:
+        ok("isn't ready" in str(x) and len(srv.messages) == n, "encrypted chat, not ready: refused, nothing sent")
+    try:
+        await c.call("edit_message", {"message_id": srv.messages[-1]["id"], "content": "secret edit"}); ok(False, "edit refused")
+    except Exception as x:
+        ok("isn't ready" in str(x) and srv.messages[-1]["content"] == "🔒 Encrypted message", "same for an edit")
+    srv.state_fail = True; e3._states.clear(); e3._known_on.clear()
+    try:
+        await c.call("send_message", {"chat_id": MAIN, "content": "x"}); ok(False, "saved on: refused")
+    except Exception as x:
+        ok("isn't ready" in str(x) and len(srv.messages) == n, "not ready, server silent: the saved state (on) still refuses it")
+    try:
+        await c.call("send_message", {"chat_id": "never-seen", "content": "x"}); ok(False, "never seen: refused")
+    except Exception as x:
+        ok("Couldn't check" in str(x) and len(srv.messages) == n, "not ready, server silent, chat never seen: refused")
+    srv.state_fail = False
+    srv.group["on"] = False; e3._states.clear()
+    await c.call("send_message", {"chat_id": MAIN, "content": "plain while off"})
+    ok(srv.messages[-1]["content"] == "plain while off", "a chat that's not encrypted still works while not ready")
+    srv.group["on"] = True; e3._states.clear()
+    if old_lock is None: lockp.unlink()
+    else: lockp.write_text(old_lock)
+    for _ in range(60):
+        if e3.active: break
+        await asyncio.sleep(0.05)
+    ok(e3.active and readied, "becomes ready by itself once it can, and tells the adapter")
+    await c.call("send_message", {"chat_id": MAIN, "content": "encrypted once ready"})
+    ok(srv.messages[-1]["e2e"] and owner.read(srv.messages[-1])["text"] == "encrypted once ready", "then sends encrypted")
+    e3.release()
     print(f"\nAll {ok_count} checks passed.")
 
 asyncio.run(main())

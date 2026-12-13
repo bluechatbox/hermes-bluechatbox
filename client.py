@@ -235,7 +235,7 @@ class BcbClient:
         """Call one MCP tool and return its structured result. While end-to-end encryption is on for
         the owner's chats, e2e.E2e encrypts and decrypts here (see e2e.py)."""
         e = self.e2e
-        if e is not None and e.active:
+        if e is not None:  # also before encryption is ready: E2e.call then guards sends (see E2e._not_ready)
             return await e.call(name, args or {}, timeout)
         return await self.call_raw(name, args, timeout)
 
