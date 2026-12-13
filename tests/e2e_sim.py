@@ -29,6 +29,7 @@ class Server:
         self.files = {}
         self.titles = {}
     def state(self, chat):
+        if getattr(self, "state_fail", False): raise Exception("server unreachable")
         g = self.group
         return {"available": True, "on": g["on"], "group_chat_id": MAIN, "epoch": g["epoch"], "generation": g["generation"]}
     def e2e(self, user, a):
@@ -179,19 +180,40 @@ async def main():
     r = await c.call("read_messages", {"chat_id": MAIN}); content = r["messages"][-1]["content"]
     ok("[file:notes.txt|10|text/plain](https://bluechatbox.com/e2e-file/" in content, "an incoming file becomes the usual token")
     url = content[content.index("(") + 1: content.index(")")]
+    body = {"data": sealed, "length": None, "read": 0}
     class Resp:
-        status_code = 200; content = sealed
+        status_code = 200
+        @property
+        def headers(self): return {"content-length": str(body["length"] if body["length"] is not None else len(body["data"]))}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def aiter_bytes(self):
+            d = body["data"]
+            for i in range(0, len(d), 65536):
+                body["read"] = i + 65536; yield d[i:i + 65536]
     class FakeHttp:
         def __init__(self, *a, **k): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
-        async def get(self, u): return Resp()
+        def stream(self, method, u): return Resp()
     import httpx; real = httpx.AsyncClient; httpx.AsyncClient = FakeHttp
     try:
         got = await e.file_for(url, 10_000_000)
+        ok(got["bytes"] == data, "the incoming file is fetched and decrypted")
+        # oversized: 3 MB under a 1 MB limit, claiming 100 bytes; the read stops early
+        body.update(data=os.urandom(3 * 1024 * 1024), length=100, read=0)
+        try:
+            await e.file_for(url, 1024 * 1024); ok(False, "an oversized download is refused")
+        except Exception as x:
+            ok("too large" in str(x) and body["read"] < 2 * 1024 * 1024, "an oversized download is cut off without reading it all")
+        body.update(length=5 * 1024 * 1024, read=0)
+        try:
+            await e.file_for(url, 1024 * 1024); ok(False, "a too-large Content-Length is refused")
+        except Exception as x:
+            ok("too large" in str(x) and body["read"] == 0, "a too-large Content-Length is refused before reading")
+        body.update(data=sealed, length=None)
     finally:
         httpx.AsyncClient = real
-    ok(got["bytes"] == data, "the incoming file is fetched and decrypted")
     stray = dict(att, id="not-tied"); owner.send(MAIN, "", attachments=[stray], _files=[])
     r = await c.call("read_messages", {"chat_id": MAIN})
     ok("e2e-file" not in r["messages"][-1]["content"], "a file the server didn't tie to the message is ignored")
@@ -238,6 +260,23 @@ async def main():
     ok(r["messages"][-1]["content"] == "after the race", "drops its own group and joins the owner's (race after the switch)")
     await c.call("send_message", {"chat_id": MAIN, "content": "reply after race"})
     ok(owner.read(srv.messages[-1])["text"] == "reply after race", "the owner reads its reply after the race")
+
+    # fail closed: the server can't say whether a chat is encrypted
+    n = len(srv.messages); e2._states.clear(); srv.state_fail = True
+    try:
+        await c.call("send_message", {"chat_id": MAIN, "content": "should not go plain"}); ok(False, "last known on: refused")
+    except Exception:
+        ok(len(srv.messages) == n, "state unreachable, last known on: the send fails and nothing goes out")
+    try:
+        await c.call("edit_message", {"message_id": srv.messages[-1]["id"], "content": "nope"}); ok(False, "edit refused")
+    except Exception:
+        ok(srv.messages[-1]["content"] == "🔒 Encrypted message", "state unreachable, last known on: the edit fails too")
+    try:
+        await c.call("send_message", {"chat_id": "never-seen", "content": "x"}); ok(False, "never seen: refused")
+    except Exception as x:
+        ok("Couldn't check" in str(x) and len(srv.messages) == n, "state unreachable, never seen: refused, nothing sent")
+    srv.state_fail = False
+    ok((e2._st.get("on") or {}).get(MAIN) is True, "the last confirmed state is saved")
 
     # lock: a second process doesn't take the state
     e3 = e2e.E2e(c, state, tmp / "e2e", lambda s: None)

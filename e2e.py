@@ -173,6 +173,7 @@ class E2e:
         self._synced: Dict[str, Dict[str, float]] = {}
         self._files: Dict[str, Dict[str, Any]] = {}
         self._last_on: Optional[bool] = None
+        self._known_on: Dict[str, bool] = {}  # last confirmed on/off per chat (also saved in state.json)
         self.on_change: Optional[Callable[[bool], Any]] = None
         self.on_devices_added: Optional[Callable[[], Any]] = None
         self._ticker: Optional[asyncio.Task] = None
@@ -313,6 +314,11 @@ class E2e:
             return hit[1]
         s = await self._e2e("state", {"chat_id": chat_id}) or {}
         self._states[chat_id] = (time.time(), s)
+        on = bool(s.get("on"))
+        self._known_on[chat_id] = on
+        if self._st and self._st.setdefault("on", {}).get(chat_id) is not on:
+            self._st["on"][chat_id] = on
+            self._save_soon()
         if chat_id == self.owner_chat:
             if self._last_on is not None and self._last_on != bool(s.get("on")) and self.on_change:
                 try:
@@ -723,12 +729,7 @@ class E2e:
         import httpx
 
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as http:
-            res = await http.get(link)
-        if res.status_code != 200:
-            raise ValueError(f"download {res.status_code}")
-        sealed = res.content
-        if len(sealed) > max_bytes + 16:
-            raise ValueError("too large")
+            sealed = await _read_bounded(http, link, max_bytes + 16, lambda code: f"download {code}", "too large")
         if base64.b64encode(hashlib.sha256(sealed).digest()).decode() != re.sub(r"\s+", "", a["sha256"]):
             raise ValueError("checksum mismatch")
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -787,12 +788,13 @@ class E2e:
                 raise ValueError("Only https links can be sent")
             import httpx
 
+            too_big = "The file is over 20 MB; encrypted chats take up to 20 MB per file"
+            headers: Dict[str, str] = {}
             async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as http:
-                res = await http.get(str(args["url"]))
-            if res.status_code != 200:
-                raise ValueError(f"Couldn't download the file ({res.status_code})")
-            data = res.content
-            mime = mime or (res.headers.get("content-type") or "").split(";")[0].strip()
+                data = await _read_bounded(
+                    http, str(args["url"]), MAX_FILE - 16, lambda code: f"Couldn't download the file ({code})", too_big, headers
+                )
+            mime = mime or (headers.get("content-type") or "").split(";")[0].strip()
             name = name or (u.path.rsplit("/", 1)[-1] or "file")
         if not data:
             raise ValueError("The file is empty")
@@ -895,13 +897,25 @@ class E2e:
             finally:
                 self._save()
 
+    async def _on_for_send(self, chat_id: str) -> bool:
+        """On or off for a send. If the server can't say, the last confirmed answer; if there's none, refuse.
+        When it was on, the encrypted send that follows needs the server too, so it fails rather than going out plain."""
+        try:
+            return bool((await self.chat_state(chat_id)).get("on"))
+        except Exception as e:
+            last = self._known_on.get(chat_id)
+            if last is None:
+                last = (self._st.get("on") or {}).get(chat_id)
+            if last is None:
+                raise RuntimeError(
+                    f"Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. ({e})"
+                ) from e
+            return bool(last)
+
     async def _pair_on(self) -> bool:
         if not self.owner_chat:
             return False
-        try:
-            return bool((await self.chat_state(self.owner_chat)).get("on"))
-        except Exception:
-            return False
+        return await self._on_for_send(self.owner_chat)
 
     async def _titled(self, tool: str, args: Dict[str, Any], encrypted, timeout: float) -> Any:
         """Plain first; while the pair is encrypted (or the server says so), the encrypted form."""
@@ -938,11 +952,7 @@ class E2e:
         c = self.c
         if tool in ("send_message", "send_file") and args.get("chat_id") and not args.get("e2e"):
             enc = self._send_encrypted if tool == "send_message" else self._send_file_encrypted
-            try:
-                on = bool((await self.chat_state(args["chat_id"])).get("on"))
-            except Exception:
-                on = False
-            if on:
+            if await self._on_for_send(args["chat_id"]):
                 return await enc(args, timeout)
             try:
                 return await c.call_raw(tool, args, timeout=timeout)
@@ -954,13 +964,8 @@ class E2e:
         if tool == "edit_message" and args.get("message_id") and not args.get("e2e"):
             mid = str(args["message_id"])
             chat = self._sent_chat.get(mid) or next((v["chat_id"] for k, v in self._plain.items() if k.startswith(f"{mid}:")), None)
-            if chat:
-                try:
-                    on = bool((await self.chat_state(chat)).get("on"))
-                except Exception:
-                    on = False
-                if on:
-                    return await self._edit_encrypted(chat, args, timeout)
+            if chat and await self._on_for_send(chat):
+                return await self._edit_encrypted(chat, args, timeout)
             return await c.call_raw(tool, args, timeout=timeout)
         if tool == "new_chat":
             return await self._titled(tool, args, lambda: self._new_chat_encrypted(args, timeout), timeout)
@@ -980,6 +985,29 @@ class E2e:
                 logger.warning("bluechatbox e2e: couldn't decrypt: %s", e)
             return r
         return await c.call_raw(tool, args, timeout=timeout)
+
+
+async def _read_bounded(
+    http: Any, url: str, limit: int, status_msg: Callable[[int], str], big_msg: str, headers: Optional[Dict[str, str]] = None
+) -> bytes:
+    """GET url, reading at most limit bytes: refuses a larger Content-Length at once, and stops reading past the limit."""
+    async with http.stream("GET", url) as res:
+        if res.status_code != 200:
+            raise ValueError(status_msg(res.status_code))
+        if headers is not None:
+            headers.update({k.lower(): v for k, v in res.headers.items()})
+        try:
+            if int(res.headers.get("content-length") or 0) > limit:
+                raise ValueError(big_msg)
+        except (TypeError, ValueError) as e:
+            if str(e) == big_msg:
+                raise
+        buf = bytearray()
+        async for chunk in res.aiter_bytes():
+            buf += chunk
+            if len(buf) > limit:
+                raise ValueError(big_msg)
+        return bytes(buf)
 
 
 def _message_id(r: Any) -> Optional[str]:
