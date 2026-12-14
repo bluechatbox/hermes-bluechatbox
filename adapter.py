@@ -236,6 +236,36 @@ def _message_id(result: Any) -> Optional[str]:
 _MEDIA_LINE = re.compile(r"(?m)^[ \t]*MEDIA:[^\n]*(\n|$)")
 
 
+# Retrying a reply's final edit when the server was only slow: Hermes otherwise posts the whole reply
+# again as a new message, under the cut-off first part.
+EDIT_RETRY_DELAYS = (1.5, 4.0)
+EDIT_TIMEOUT_SECONDS = 20.0
+STREAM_DEDUP_SECONDS = 180
+
+
+def _quiet(task: "asyncio.Future") -> None:
+    """A shielded send or edit outlived its caller: its outcome is read elsewhere, so don't log it as lost."""
+    if not task.cancelled():
+        task.exception()
+
+
+def _norm(t: str) -> str:
+    return re.sub(r"\s+", " ", t or "").strip()
+
+
+def _same_text(a: str, b: str) -> bool:
+    """Equal apart from spacing (Hermes and the stream may differ in blank lines and trailing spaces)."""
+    return _norm(a) == _norm(b)
+
+
+def _transient(e: Exception) -> bool:
+    """A failure worth retrying: a network error, a timeout, or the server busy (5xx)."""
+    if isinstance(e, httpx.TransportError):
+        return True
+    t = str(e).lower()
+    return bool(re.search(r"timeout|timed out|\((?:500|502|503|504)\)|upstream|temporarily", t))
+
+
 def strip_media_lines(text: str) -> str:
     return _MEDIA_LINE.sub("", text or "").rstrip()
 
@@ -275,6 +305,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._resync_busy = False
         self._resynced: set = set()  # chat|since switches already handled
         self._last_out: Dict[str, float] = {}  # chat -> when the agent last posted there
+        self._last_mid: Dict[str, str] = {}  # chat -> the agent's latest text message there
+        # chat -> the streamed reply in progress: {"mid", "shown" (text on screen), "at", "pending" (final edit task)}
+        self._streams: Dict[str, Dict[str, Any]] = {}
         self._activity: Dict[str, str] = {}  # chat -> latest thing the agent did there (a task card's step)
 
     # -- lifecycle ----------------------------------------------------------
@@ -791,6 +824,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if mid:
             self._sent_at[mid] = time.time()
             self._last_out[chat_id] = time.time()
+            self._last_mid[chat_id] = mid
             if len(self._sent_at) > 500:
                 self._sent_at = dict(list(self._sent_at.items())[-250:])
         return mid
@@ -822,8 +856,21 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             args["streaming"] = True
         if not args["content"]:
             return SendResult(success=True, message_id=mid)
+        rec = self._stream_of(mid)
         try:
-            await self._client.call("edit_message", args)
+            if finalize:
+                # Hermes gives the stream 5 s to finish, then cancels it and posts the reply again as a
+                # new message. On a slow server the final edit can take longer: it carries on regardless
+                # (shielded), and send() below waits for it instead of posting the reply twice.
+                task = asyncio.ensure_future(self._edit_call(args, finalize))
+                task.add_done_callback(_quiet)
+                if rec is not None:
+                    rec["pending"], rec["pending_text"] = task, args["content"]
+                await asyncio.shield(task)
+            else:
+                await self._edit_call(args, finalize)
+            if rec is not None:
+                rec["shown"], rec["edited"] = args["content"], True
             if finalize:
                 # Waits for any "typing…" call already on its way, so the clear is always the last word.
                 await self.stop_typing(self._target(chat_id))
@@ -842,9 +889,117 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                     return SendResult(success=True, message_id=mid)
                 except Exception as e2:
                     return SendResult(success=False, error=str(e2))
-            return SendResult(success=False, error=str(e))
+            return self._edit_failed(mid, finalize, e)
         except Exception as e:
-            return SendResult(success=False, error=str(e))
+            return self._edit_failed(mid, finalize, e)
+
+    async def _edit_call(self, args: Dict[str, Any], finalize: bool) -> None:
+        """One edit, retried when the server was only slow or briefly unreachable. An edit sets the
+        whole text, so a retry can't double anything. A streaming frame gets one try: the next frame
+        or the final edit carries the same text anyway."""
+        delays = EDIT_RETRY_DELAYS if finalize else ()
+        for i in range(len(delays) + 1):
+            try:
+                await self._client.call("edit_message", args, timeout=EDIT_TIMEOUT_SECONDS)
+                return
+            except (BcbError, httpx.TransportError) as e:
+                if i == len(delays) or not _transient(e):
+                    raise
+                logger.info("[%s] edit failed (%s), retrying", self.name, str(e)[:120])
+                await asyncio.sleep(delays[i])
+
+    def _edit_failed(self, mid: str, finalize: bool, e: Exception) -> SendResult:
+        """A failed streaming frame is skipped, not reported: Hermes would stop editing and post the
+        rest of the reply as a new message, so the start would show twice (the final edit still
+        carries the whole text). A failed final edit is reported, and Hermes sends the reply anew."""
+        if not finalize:
+            logger.info("[%s] streaming edit skipped: %s", self.name, str(e)[:160])
+            return SendResult(success=True, message_id=mid)
+        logger.warning("[%s] final edit failed: %s", self.name, str(e)[:200])
+        return SendResult(success=False, error=str(e))
+
+    async def _send_stream_start(
+        self, chat_id: str, content: str, reply_to: Optional[str], buttons: Optional[List[Dict[str, str]]],
+        rec: Dict[str, Any],
+    ) -> Optional[str]:
+        target = await self._reply_target(chat_id, reply_to)
+        mid = await self._send_text(chat_id, content, target, buttons, streaming=True)
+        rec["mid"] = mid
+        return mid
+
+    async def _drop_stranded_start(self, chat_id: str) -> None:
+        """A streamed message whose first few words went out but no edit ever followed (Hermes gave up
+        on that stream, e.g. while the first frame was slow) shows a cut-off fragment like "This" or
+        "Confirmed — NAS". When the next message comes in that chat, take the fragment away."""
+        rec = self._streams.get(chat_id)
+        if not rec or rec.get("edited"):
+            return
+        sending = rec.get("sending")
+        if sending is not None and not sending.done():
+            return  # still on its way: leave it to Hermes
+        mid, shown = rec.get("mid"), (rec.get("shown") or "").strip()
+        self._streams.pop(chat_id, None)
+        if not mid or self._last_mid.get(chat_id) != mid or time.time() - rec.get("at", 0) > STREAM_DEDUP_SECONDS:
+            return
+        if len(shown) > 60 or re.search(r"[.!?:)\]\"'”…]$", shown):
+            return  # looks like a whole message, not a cut-off start
+        try:
+            await self._client.call("delete_message", {"message_id": mid})
+            logger.info("[%s] removed a cut-off streamed fragment (%d chars)", self.name, len(shown))
+        except Exception as e:
+            logger.info("[%s] couldn't remove a cut-off fragment: %s", self.name, str(e)[:120])
+
+    def _stream_of(self, mid: str) -> Optional[Dict[str, Any]]:
+        for rec in self._streams.values():
+            if rec.get("mid") == mid:
+                return rec
+        return None
+
+    async def _deliver_as_stream(self, chat_id: str, content: str) -> Optional[str]:
+        """Hermes posts a streamed reply again as a new message when it couldn't confirm the stream's
+        final edit (a slow server, or its 5 s limit). If that reply is the one streaming in this chat,
+        finish the streamed message instead: wait for its final edit, or edit it to the whole text.
+        Returns the message id when the reply is on screen that way, else None (send it normally)."""
+        rec = self._streams.get(chat_id)
+        if not rec or time.time() - rec.get("at", 0) > STREAM_DEDUP_SECONDS:
+            return None
+        sending = rec.get("sending")
+        if sending is not None and not sending.done():
+            try:  # its first frame is still on its way
+                await asyncio.wait_for(asyncio.shield(sending), timeout=30)
+            except Exception:
+                pass
+        mid = rec.get("mid")
+        if not mid:
+            return None
+        if self._last_mid.get(chat_id) != mid:
+            return None  # something was posted after it: a new message is right
+        text = bcb_bullets(content).strip()
+        if not text or len(text) > MAX_MESSAGE_LENGTH:
+            return None
+        task = rec.get("pending")
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=30)
+                if task.exception() is None:
+                    rec["shown"] = rec.get("pending_text") or rec.get("shown", "")
+            except Exception:
+                pass
+        shown = (rec.get("shown") or "").strip()
+        if shown and _same_text(shown, text):
+            logger.info("[%s] reply already on screen in the streamed message; not posting it twice", self.name)
+            return mid
+        if not shown or not _norm(text).startswith(_norm(shown)):
+            return None  # a different text, not this reply
+        try:
+            await self._edit_call({"message_id": mid, "content": text, "streaming_done": True}, True)
+        except Exception as e:
+            logger.warning("[%s] couldn't finish the streamed reply (%s); posting it anew", self.name, str(e)[:160])
+            return None
+        rec["shown"] = text
+        self._last_edit[mid] = (time.time(), text)
+        logger.info("[%s] finished the streamed reply in place instead of posting it twice", self.name)
+        return mid
 
     def format_tool_event(self, event: Any, *args, **kwargs) -> Optional[str]:
         # A reaction speaks for itself: no "😀 bluechatbox_react..." progress bubble for it.
@@ -1398,10 +1553,30 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         chat_id = self._target(chat_id)
         self._clear_status(chat_id)
         try:
-            target = await self._reply_target(chat_id, reply_to)
             # Hermes marks the first frame of a streamed reply with expect_edits (v0.23+).
             streaming = bool((metadata or {}).get("expect_edits"))
-            mid = await self._send_text(chat_id, content, target, command_buttons(content), streaming=streaming)
+            buttons = command_buttons(content)
+            if not streaming and not buttons:
+                done = await self._deliver_as_stream(chat_id, content)
+                if done:
+                    self._streams.pop(chat_id, None)
+                    return SendResult(success=True, message_id=done)
+            await self._drop_stranded_start(chat_id)
+            if streaming:
+                # The first frame of a streamed reply. Hermes cancels the stream 5 s after the reply is
+                # done; on a slow server this send may still be on its way then. It carries on
+                # (shielded), and the reply Hermes then posts in full is matched to it (see above).
+                rec: Dict[str, Any] = {"mid": None, "shown": bcb_bullets(content).strip(), "at": time.time()}
+                task = asyncio.ensure_future(self._send_stream_start(chat_id, content, reply_to, buttons, rec))
+                task.add_done_callback(_quiet)
+                rec["sending"] = task
+                self._streams[chat_id] = rec
+                mid = await asyncio.shield(task)
+            else:
+                target = await self._reply_target(chat_id, reply_to)
+                mid = await self._send_text(chat_id, content, target, buttons)
+                if mid:
+                    self._streams.pop(chat_id, None)
             return SendResult(success=True, message_id=mid)
         except httpx.TransportError as e:
             return SendResult(success=False, error=str(e), retryable=True)
