@@ -231,6 +231,15 @@ def _message_id(result: Any) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+# Hermes's MEDIA:<path> lines are instructions to attach a file, not text for the chat. Hermes sends the file
+# itself; while a reply streams, the line can show up in the text first, so it's taken out of what we post.
+_MEDIA_LINE = re.compile(r"(?m)^[ \t]*MEDIA:[^\n]*(\n|$)")
+
+
+def strip_media_lines(text: str) -> str:
+    return _MEDIA_LINE.sub("", text or "").rstrip()
+
+
 class BlueChatBoxAdapter(BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True
@@ -797,7 +806,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if sent is None or time.time() - sent > EDIT_WINDOW_SECONDS:
             return SendResult(success=False, error="message can no longer be edited")
         # Hermes adds a "▉" cursor while streaming; the app shows its own typing dot instead.
-        text = bcb_bullets(re.sub(r"\s*\u2589\s*$", "", content or "")).strip()
+        text = bcb_bullets(strip_media_lines(re.sub(r"\s*\u2589\s*$", "", content or ""))).strip()
         if len(text) > MAX_MESSAGE_LENGTH:
             return SendResult(success=False, error="too long for one message")
         last_at, last_text = self._last_edit.get(mid, (0.0, ""))
@@ -1381,7 +1390,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._client:
             return SendResult(success=False, error="BlueChatBox is not connected")
-        content = re.sub(r"\s*\u2589\s*$", "", content or "")  # Hermes's streaming cursor
+        content = strip_media_lines(re.sub(r"\s*\u2589\s*$", "", content or ""))  # Hermes's streaming cursor and MEDIA: lines
         if self._stopped_in(chat_id):
             return SendResult(success=True)  # the owner tapped Stop: the rest of that turn isn't posted
         if not content.strip() or _REACT_PROGRESS.match(content.strip()) or _SILENT.match(content.strip()):
