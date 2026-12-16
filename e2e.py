@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import json
 import logging
@@ -46,6 +47,54 @@ FILE_LINK = "https://bluechatbox.com/e2e-file/"
 
 # Tools that send something to a chat: refused before encryption is ready if the chat is encrypted.
 _SENDS = {"send_message", "send_file", "edit_message", "new_chat", "set_chat_title", "create_poll", "report_scheduled_jobs"}
+
+ACCEPT_OFF = "accept-off"  # marker file written by `hermes bluechatbox encryption accept-off`
+HELD = (
+    "BlueChatBox says end-to-end encryption was turned off for this chat, but this computer hasn't received your "
+    "signed confirmation, so nothing was sent unencrypted. Turn encryption off again from an up-to-date BlueChatBox "
+    "app, or run `hermes bluechatbox encryption accept-off` on this computer."
+)
+
+
+class HeldError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__(HELD)
+
+
+def accept_off_locally(folder: Path) -> None:
+    """For the person running Hermes: accept that encryption is off without the owner's signed notice
+    (no owner device can make one any more, say). Used once, on the next check."""
+    _write_secret(folder / ACCEPT_OFF, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()).encode())
+
+
+class _TaskLock:
+    """An asyncio lock the task holding it may take again (a check made while the MLS state is held)."""
+
+    def __init__(self) -> None:
+        self._l = asyncio.Lock()
+        self._holder: Optional[asyncio.Task] = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        return self._l.locked()
+
+    def held_here(self) -> bool:
+        return self._holder is not None and self._holder is asyncio.current_task()
+
+    async def __aenter__(self) -> "_TaskLock":
+        if self.held_here():
+            self._depth += 1
+            return self
+        await self._l.acquire()
+        self._holder, self._depth = asyncio.current_task(), 1
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self._holder = None
+            self._l.release()
+
 
 # Test stand-in for the SSRF-safe HTTP client (production uses Hermes's utils.url_safety).
 _NET: Dict[str, Any] = {}
@@ -216,7 +265,7 @@ class E2e:
         self._plain: Dict[str, Dict[str, Any]] = {}
         self._plain_dirty = False
         self._lost_device: Optional[str] = None
-        self._lock = asyncio.Lock()
+        self._lock = _TaskLock()
         self._states: Dict[str, Any] = {}
         self._sent_chat: Dict[str, str] = {}
         self._synced: Dict[str, Dict[str, float]] = {}
@@ -229,6 +278,16 @@ class E2e:
         self._retry: Optional[asyncio.Task] = None
         self.retry_s = 60.0
         self.on_ready: Optional[Callable[[], Any]] = None
+        self.is_pair_chat: Optional[Callable[[str], bool]] = None  # the owner's side chats (set by the adapter)
+        self._held_logged: set = set()
+        self._bad_notices: set = set()
+        # Rows of the encrypted chat this install decrypted (by id(row)): what may count as the owner's word.
+        self._opened: Dict[int, Any] = {}
+        self._own_rows: Dict[int, Any] = {}
+        self._in_rows: Dict[int, Any] = {}
+        self._shown: Dict[int, Any] = {}
+        # Titles decrypted and checked here (by id(chat object)).
+        self._ok_titles: Dict[int, Any] = {}
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -311,7 +370,7 @@ class E2e:
                 try:
                     await self._load()
                     await self._register()
-                    if s.get("on") and s.get("group_chat_id"):
+                    if s.get("on") and not s.get("held") and s.get("group_chat_id"):
                         await self._sync(s["group_chat_id"], True, True)
                 finally:
                     self._save()
@@ -324,8 +383,8 @@ class E2e:
         return True
 
     async def _tick(self) -> None:
-        """Keep the member list current while the gateway runs (a new owner device gets in within a
-        minute); top up key packages every 10 minutes."""
+        """Keep up with the owner's commits (their apps add and remove devices); top up key packages
+        every 10 minutes."""
         ticks = 0
         while True:
             await asyncio.sleep(60)
@@ -336,7 +395,7 @@ class E2e:
                     try:
                         if ticks % 10 == 0:
                             await self._register()
-                        if now.get("on") and now.get("group_chat_id"):
+                        if now.get("on") and not now.get("held") and now.get("group_chat_id"):
                             await self._sync(now["group_chat_id"], True, True)
                     finally:
                         self._save()
@@ -359,8 +418,8 @@ class E2e:
         s = await self.chat_state(self.owner_chat, fresh=True)
         if not s.get("on"):
             return True
-        if not s.get("group_chat_id"):
-            return False
+        if s.get("held") or not s.get("group_chat_id"):
+            return False  # held: stays pending until the owner's notice (or accept-off)
         async with self._lock:
             try:
                 await self._load()
@@ -389,7 +448,7 @@ class E2e:
         hit = self._states.get(chat_id)
         if hit and not fresh and time.time() - hit[0] < 30:
             return hit[1]
-        s = await self._e2e("state", {"chat_id": chat_id}) or {}
+        s = await self._guard_off(chat_id, await self._e2e("state", {"chat_id": chat_id}) or {})
         self._states[chat_id] = (time.time(), s)
         on = bool(s.get("on"))
         self._known_on[chat_id] = on
@@ -404,6 +463,111 @@ class E2e:
                     pass
             self._last_on = bool(s.get("on"))
         return s
+
+    # -- only the owner turns encryption off ------------------------------------
+    # The server says whether the chat is encrypted, but a server that could just say "off" could read the
+    # agent's next messages. So once this install has seen the chat encrypted, "off" counts only with the
+    # owner's notice: an MLS message from one of their devices, in the pair's group, saying this generation is
+    # turned off. Without it the chat is still treated as encrypted (held), and nothing is sent at all.
+
+    def _read_saved(self) -> Dict[str, Any]:
+        if self._st:
+            return self._st
+        try:
+            return json.loads((self.dir / "state.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _need_of(self, main: str) -> Optional[int]:
+        st = self._read_saved()
+        n = (st.get("need") or {}).get(main)
+        if isinstance(n, int):
+            return n
+        if (st.get("on") or {}).get(main) is True:  # saved by a version before `need`
+            return int((st.get("gen") or {}).get(main) or 0)
+        return None
+
+    async def _guard_off(self, chat_id: str, s: Dict[str, Any]) -> Dict[str, Any]:
+        main = str(s.get("group_chat_id") or self.owner_chat or chat_id)
+        if s.get("on"):
+            if self._st:
+                gen = int(s.get("generation") or 0)
+                if self._st.setdefault("need", {}).get(main) != gen:
+                    self._st["need"][main] = gen
+                    self._save_soon()
+            self._held_logged.discard(main)
+            return s
+        need = self._need_of(main)
+        if need is None:
+            return s
+        ok = False
+        if self._st and self._device is not None:
+            try:
+                async with self._lock:
+                    try:
+                        ok = await self._accept_off(main, need, s)
+                    finally:
+                        self._save()
+            except Exception:
+                ok = False
+        if ok:
+            self._held_logged.discard(main)
+            return s
+        if main not in self._held_logged:
+            self._held_logged.add(main)
+            logger.warning(
+                "bluechatbox: the server says encryption was turned off, but there's no signed confirmation from your "
+                "device; nothing will be sent unencrypted. Turn it off again from an up-to-date BlueChatBox app, or run "
+                "`hermes bluechatbox encryption accept-off`."
+            )
+        return {**s, "on": True, "held": True}
+
+    async def _accept_off(self, main: str, need: int, s: Dict[str, Any]) -> bool:
+        """True once the chat may go back to plain: the owner's notice checks out, or accept-off was run here."""
+        def done(how: str) -> bool:
+            (self._st.get("need") or {}).pop(main, None)
+            self._st.setdefault("on", {})[main] = False
+            logger.info("bluechatbox e2e: encryption turned off (%s)", how)
+            return True
+
+        marker = self.dir / ACCEPT_OFF
+        if marker.exists():
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+            return done("accepted on this computer")
+        n = s.get("off_notice") or {}
+        msg = n.get("msg") if isinstance(n, dict) else None
+        try:
+            ngen = int(n.get("generation")) if isinstance(n, dict) and n.get("generation") is not None else None
+        except (TypeError, ValueError):
+            ngen = None
+        if not isinstance(msg, str) or not msg or ngen != need:
+            return False
+        key = hashlib.sha256(msg.encode()).hexdigest()
+        if key in self._bad_notices:
+            return False
+        d, g = self._device, _gid(main)
+        if not d.has_group(g) or int((self._st.get("gen") or {}).get(main) or 0) != need:
+            return False
+        try:
+            if int(n.get("epoch") or 0) > int(d.epoch(g)):
+                await self._apply_commits(main)
+        except Exception:
+            return False  # a server hiccup: tried again next time
+        ok = False
+        try:
+            got = d.process(g, _unb64(msg))
+            body = json.loads(bytes(got.plaintext).decode()) if got.kind == "app" and got.plaintext is not None else None
+            off = (body or {}).get("e2e_off") if isinstance(body, dict) else None
+            ok = isinstance(body, dict) and body.get("chat_id") == main and isinstance(off, dict) and off.get("generation") == need
+        except Exception:
+            ok = False
+        if not ok:
+            self._bad_notices.add(key)
+            return False
+        return done("signed by the owner's device")
 
     async def _load(self) -> None:
         if self._device is not None:
@@ -480,9 +644,9 @@ class E2e:
     # -- group ----------------------------------------------------------------
 
     async def _sync(self, main: str, on: bool, force: bool = False) -> bool:
-        """Join from a waiting welcome, apply missed commits and (while on) add the owner's and our
-        devices that should be in and remove ones that are gone. Creates the group if nobody has yet.
-        False if we're not in it yet. Call with the lock held."""
+        """Join from a waiting welcome and apply missed commits. False if we're not in it yet (the owner's
+        app lets this install in). Who is in the group is the owner's to decide: their apps add and remove
+        devices, so nothing the server lists can be let in from here. Call with the lock held."""
         d, g, now = self._device, _gid(main), time.time()
         # A new generation means the owner started the group afresh: drop our old copy.
         try:
@@ -510,14 +674,11 @@ class E2e:
             break
         else:
             return False
-        if on and (force or now - last["roster"] > 60):
-            await self._reconcile(main)
-            last["roster"] = now
         self._synced[main] = last
         return True
 
     async def _join_or_create(self, main: str, on: bool) -> bool:
-        """In the group: joined from a waiting welcome, or created by us if nobody has yet."""
+        """In the group: already, or joined from a waiting welcome. Never started here."""
         d, g = self._device, _gid(main)
         if not d.has_group(g):
             r = await self._e2e("welcomes", {"device_id": self._st["device_id"]})
@@ -533,15 +694,7 @@ class E2e:
                     await self._e2e("ack_welcome", {"id": w["id"]})
                 except Exception:
                     pass
-        if not d.has_group(g):
-            r = await self._e2e("epoch", {"chat_id": main})
-            epoch = int((r or {}).get("epoch", 0) if isinstance(r, dict) else (r or 0))
-            if epoch > 0 or not on:
-                return False  # someone else made it: we wait to be added
-            d.create_group(g)
-            self._st["joined"][main] = 0
-            self._st.setdefault("created", {})[main] = True
-        return True
+        return bool(d.has_group(g))
 
     def _drop_own_group(self, main: str) -> bool:
         """A group we created ourselves that another member's group won over (both started it at
@@ -579,59 +732,6 @@ class E2e:
                     self._st.setdefault("created", {}).pop(main, None)  # someone else's commit applied: it's the real group
             if len(commits) < 500:
                 return True
-
-    async def _reconcile(self, main: str) -> None:
-        d, g = self._device, _gid(main)
-        owner = self.state.get("owner_user_id")
-        if not owner:
-            return
-        want: List[Dict[str, str]] = []
-        for u in (owner, self._st["user_id"]):
-            r = await self._e2e("devices", {"user_id": u}) or {}
-            for x in r.get("devices") or []:
-                want.append({"user": u, "device": x["device_id"]})
-        ident = lambda m: f"{m['user']}/{m['device']}"
-        me = f"{self._st['user_id']}/{self._st['device_id']}"
-        for _ in range(3):
-            have = {bytes(m).decode() for m in d.members(g)}
-            want_ids = {ident(m) for m in want}
-            missing = [m for m in want if ident(m) not in have]
-            gone = [i for i in have if i not in want_ids and i != me]
-            if not missing and not gone:
-                return
-            adds = []
-            for m in missing:
-                try:
-                    r = await self._e2e("claim_key_package", {"user_id": m["user"], "device_id": m["device"]})
-                    kp = r.get("key_package") if isinstance(r, dict) else r
-                    adds.append((m, _unb64(str(kp))))
-                except Exception:
-                    pass  # no key package left: added once it publishes more
-            if not adds and not gone:
-                return
-            epoch = int(d.epoch(g))
-            c = d.change_members(g, [kp for _, kp in adds], [i.encode() for i in gone])
-            welcome = _b64(c.welcome) if c.welcome else None
-            args: Dict[str, Any] = {"chat_id": main, "device_id": self._st["device_id"], "epoch": epoch, "commit": _b64(c.commit)}
-            if welcome:
-                args["welcomes"] = [{"user_id": m["user"], "device_id": m["device"], "welcome": welcome} for m, _ in adds]
-            try:
-                await self._e2e("submit_commit", args)
-                d.apply_pending_commit(g)
-                self._st.setdefault("created", {}).pop(main, None)
-                logger.info("bluechatbox e2e: %d device(s) added, %d removed", len(adds), len(gone))
-                if adds and self.on_devices_added:
-                    try:
-                        self.on_devices_added()
-                    except Exception:
-                        pass
-                return
-            except Exception as e:
-                d.clear_pending_commit(g)
-                if "mls_epoch_conflict" not in str(e):
-                    raise
-                if not await self._apply_commits(main):  # someone else committed first: take theirs, try again
-                    return  # our own group lost: dropped; the next sync joins from the welcome
 
     # -- messages -------------------------------------------------------------
 
@@ -681,7 +781,7 @@ class E2e:
         for o, chat in items:
             p = self._plain.get(_key_of(str(o.get("id") or o.get("message_id")), o["e2e"]["msg"]))
             if p:
-                self._show(o, p)
+                self._show(o, p, chat)
             else:
                 need.append((o, chat))
         if not need:
@@ -694,7 +794,7 @@ class E2e:
             except Exception:
                 s = {}
             if not s.get("group_chat_id"):
-                self._show(o, {"chat_id": chat, "text": None, "failed": "unreadable", "at": time.time()})
+                self._show(o, {"chat_id": chat, "text": None, "failed": "unreadable", "at": time.time()}, chat)
                 continue
             by_main.setdefault(s["group_chat_id"], []).append((o, chat))
         async with self._lock:
@@ -712,7 +812,7 @@ class E2e:
                         key = _key_of(mid, o["e2e"]["msg"])
                         known = self._plain.get(key)
                         if known:
-                            self._show(o, known)
+                            self._show(o, known, chat)
                             continue
                         try:
                             if not in_group:
@@ -727,7 +827,7 @@ class E2e:
                             if got.kind != "app" or got.plaintext is None:
                                 raise RuntimeError(str(got.kind))
                             body = json.loads(bytes(got.plaintext).decode())
-                            if body.get("chat_id") and body["chat_id"] != chat:
+                            if body.get("chat_id") != chat:
                                 raise RuntimeError("wrong chat")  # the server can't move a message unnoticed
                             files = [str(f) for f in o.get("e2e_files") or []]
                             atts = [
@@ -736,11 +836,11 @@ class E2e:
                             ]
                             if not atts:  # an encrypted edit carries only the new text: the post keeps its files
                                 for k, v in self._plain.items():
-                                    if k.startswith(f"{mid}:") and v.get("attachments"):
+                                    if k.startswith(f"{mid}:") and v.get("chat_id") == chat and v.get("attachments"):
                                         atts = v["attachments"]
                                         break
                             extra = {k: body[k] for k in ("location", "meeting_point", "contact") if k in body}
-                            p: Dict[str, Any] = {"chat_id": chat, "text": str(body.get("text") or ""), "reply_to": body.get("reply_to"), "at": time.time()}
+                            p: Dict[str, Any] = {"chat_id": chat, "text": str(body.get("text") or ""), "reply_to": body.get("reply_to"), "at": time.time(), "in": True}
                             if body.get("buttons"):
                                 p["buttons"] = body["buttons"]
                             if atts:
@@ -753,14 +853,18 @@ class E2e:
                             p = {"chat_id": chat, "text": None, "at": time.time(), "failed": "before_device" if before else "unreadable"}
                             if hiccup:
                                 p["failed"] = "unreadable"
-                                self._show(o, p)
+                                self._show(o, p, chat)
                                 continue
                         self._keep(key, p)
-                        self._show(o, p)
+                        self._show(o, p, chat)
             finally:
                 self._save()
 
-    def _show(self, o: Dict[str, Any], p: Dict[str, Any]) -> None:
+    def _show(self, o: Dict[str, Any], p: Dict[str, Any], chat: str) -> None:
+        # A remembered copy counts only in the chat it was decrypted in: the same row turning up in another
+        # chat gets the "can't read this" line, never that chat's text.
+        if p.get("chat_id") != chat:
+            p = {"chat_id": chat, "text": None, "failed": "unreadable", "at": time.time()}
         text = p.get("text")
         o["content"] = text if text is not None else (BEFORE_DEVICE if p.get("failed") == "before_device" else PLACEHOLDER)
         # Files become the usual content tokens, with stand-in links that file_for() serves.
@@ -774,14 +878,177 @@ class E2e:
                 name = re.sub(r"[\]|]", "_", str(a.get("name") or "file"))
                 token = f"[file:{name}|{int(a.get('size') or 0)}|{a.get('mime') or ''}]({url}{frag})"
             o["content"] = f"{o['content']}\n{token}" if o["content"] else token
-        if p.get("reply_to") and not o.get("reply_to"):
-            o["reply_to"] = p["reply_to"]
-        if p.get("buttons") and not o.get("buttons"):
+        # What the agent acts on comes from inside the encrypted body only: anything the server put beside it
+        # (a reply, buttons, cards, a text field) is dropped.
+        o["reply_to"] = p.get("reply_to") or None
+        o.pop("reply_to_id", None)
+        if isinstance(o.get("payload"), dict):
+            o["payload"].pop("reply_to", None)
+        if p.get("buttons"):
             o["buttons"] = p["buttons"]
-        for k, v in (p.get("extra") or {}).items():
-            if o.get(k) is None:
-                o[k] = v
+        else:
+            o.pop("buttons", None)
+        extra = p.get("extra") or {}
+        for k in ("location", "meeting_point", "contact", "poll"):
+            if k in extra:
+                o[k] = extra[k]
+            else:
+                o.pop(k, None)
+        o.pop("text", None)
         o["e2e_plain"] = text is not None
+        k = id(o)
+        self._shown[k] = o
+        if text is not None:
+            self._opened[k] = o
+        else:
+            self._opened.pop(k, None)
+        if p.get("own"):
+            self._own_rows[k] = o
+        else:
+            self._own_rows.pop(k, None)
+        if p.get("in") and not p.get("own") and text is not None:
+            self._in_rows[k] = o
+        else:
+            self._in_rows.pop(k, None)
+        for m in (self._shown, self._opened, self._own_rows, self._in_rows):  # rows are kept only for a while
+            if len(m) > 4000:
+                for x in list(m)[:2000]:
+                    m.pop(x, None)
+
+    # -- what counts as the owner's word ---------------------------------------
+
+    async def pair_on(self, fresh: bool = False) -> bool:
+        """Whether the chat with the owner is encrypted as far as this computer knows (the server saying
+        "off" without the owner's signed notice still counts as encrypted)."""
+        owner = self.owner_chat
+        if not owner:
+            return False
+        try:
+            return bool((await self.chat_state(owner, fresh)).get("on"))
+        except Exception:
+            last = self._known_on.get(owner)
+            if last is None:
+                last = (self._read_saved().get("on") or {}).get(owner)
+            if last is None:
+                last = _saved_on(self.dir, owner)
+            return last is True
+
+    def was_opened(self, m: Any) -> bool:
+        """Whether this row's content was decrypted from the group here."""
+        return isinstance(m, dict) and self._opened.get(id(m)) is m
+
+    async def inbound_ok(self, m: Any) -> bool:
+        """Whether a message may be acted on. In an encrypted chat only a message decrypted here from someone
+        else's message counts (or our own "can't read this" line in its place): a plain row there, or the
+        agent's own message handed back as the owner's, is the server's word, not the owner's."""
+        if not isinstance(m, dict) or not self.owner_chat:
+            return True
+        k = id(m)
+        if self._own_rows.get(k) is m:
+            return False
+        if self._opened.get(k) is m:
+            return self._in_rows.get(k) is m
+        if self._shown.get(k) is m:
+            return True
+        if not await self.pair_on():
+            return True
+        return not await self.pair_on(True)  # encrypted a moment ago: ask again, the owner may just have turned it off
+
+    async def open_action(self, blob: Any) -> Optional[Dict[str, Any]]:
+        """An owner action (Stop, delete or clear a chat, a reaction, ...) that the owner's device sent encrypted
+        in the pair's group. Returns the action when it is genuine, current and new; otherwise None. Checked: it
+        decrypts as a message of this pair's group, names this pair, carries the current encryption generation,
+        was made in the last 24 hours, and its id hasn't been carried out before (ids are kept on disk)."""
+        owner = self.owner_chat
+        if not owner or not self.active or not isinstance(blob, dict) or not isinstance(blob.get("msg"), str):
+            return None
+        try:
+            s = await self.chat_state(owner)
+        except Exception:
+            return None
+        main = s.get("group_chat_id")
+        if not s.get("on") or s.get("held") or not main:
+            return None
+        async with self._lock:
+            try:
+                await self._load()
+                if not await self._sync(main, False):
+                    return None
+                g = _gid(main)
+                if int(blob.get("epoch") or 0) > int(self._device.epoch(g)):
+                    await self._sync(main, False, True)
+                got = self._device.process(g, _unb64(blob["msg"]))
+                if got.kind != "app" or got.plaintext is None:
+                    return None
+                body = json.loads(bytes(got.plaintext).decode())
+                a, now = (body or {}).get("action"), time.time() * 1000
+                if not isinstance(body, dict) or body.get("chat_id") != main or not isinstance(a, dict) or not isinstance(a.get("kind"), str):
+                    return None
+                if not isinstance(body.get("gen"), int) or body["gen"] != int(s.get("generation") or 0):
+                    return None
+                if not isinstance(body.get("id"), str) or not body["id"] or not isinstance(body.get("at"), (int, float)):
+                    return None
+                if body["at"] < now - 86_400_000 or body["at"] > now + 600_000:
+                    return None
+                seen = self._st.setdefault("acts", {})
+                for k in [k for k, v in seen.items() if now - float(v) > 172_800_000]:
+                    seen.pop(k, None)
+                if body["id"] in seen:
+                    return None
+                seen[body["id"]] = now
+                return a
+            except Exception:
+                return None
+            finally:
+                self._save()
+
+    def _seal_rows(self, tool: str, r: Any, asked: Optional[str]) -> None:
+        """Message rows of the encrypted chats with the owner, as returned to the plugin: only rows decrypted
+        here (or our own "can't read this" line in their place) keep their content. In history (read_messages)
+        any other row is left out, and so is a row that names another chat than the one asked for. In the live
+        feed (wait_for_messages) it stays, so the reader moves past it, but emptied of everything the server wrote."""
+        rows = r.get("messages") if isinstance(r, dict) else None
+        if not isinstance(rows, list) or not rows:
+            return
+        history = tool == "read_messages"
+        keep_fields = {"id", "message_id", "chat_id", "seq", "created_at", "sender", "user_id", "sender_id", "is_mine", "from_self", "is_ai", "side_chat"}
+        out = []
+        for m in rows:
+            if not isinstance(m, dict):
+                out.append(m)
+                continue
+            if history and asked and isinstance(m.get("chat_id"), str) and m["chat_id"] != asked:
+                continue
+            chat = m.get("chat_id") if isinstance(m.get("chat_id"), str) else asked
+            if self._shown.get(id(m)) is m or not chat or not self._sealed_chat(chat):
+                out.append(m)
+                continue
+            if history:
+                continue
+            for k in list(m):
+                if k not in keep_fields:
+                    m.pop(k, None)
+            m["content"] = ""
+            out.append(m)
+        r["messages"] = out
+
+    def _sealed_chat(self, chat: str) -> bool:
+        """A chat of the encrypted pair (the owner's main chat or a side chat), by what this computer last knew."""
+        hit = self._states.get(chat)
+        if hit:
+            return bool(hit[1].get("on"))
+        owner = self.owner_chat
+        if not owner:
+            return False
+        if chat != owner and not (self.is_pair_chat and self.is_pair_chat(chat)):
+            return False
+        hit = self._states.get(owner)
+        if hit:
+            return bool(hit[1].get("on"))
+        last = self._known_on.get(owner)
+        if last is None:
+            last = (self._read_saved().get("on") or {}).get(owner)
+        return last is True
 
     @staticmethod
     def is_file_link(url: str) -> bool:
@@ -829,7 +1096,7 @@ class E2e:
         mid = _message_id(r)
         if mid:
             self._sent_chat[mid] = args["chat_id"]
-            self._keep(_key_of(mid, e["msg"]), {"chat_id": args["chat_id"], "text": body["text"], "reply_to": args.get("reply_to"), "at": time.time()})
+            self._keep(_key_of(mid, e["msg"]), {"chat_id": args["chat_id"], "text": body["text"], "reply_to": args.get("reply_to"), "at": time.time(), "own": True})
             self._save_soon()
         return r
 
@@ -844,8 +1111,8 @@ class E2e:
                 out[k] = args[k]
         r = await self.c.call_raw("edit_message", out, timeout=timeout)
         mid = str(args["message_id"])
-        atts = next((v["attachments"] for k, v in self._plain.items() if k.startswith(f"{mid}:") and v.get("attachments")), None)
-        p: Dict[str, Any] = {"chat_id": chat_id, "text": body["text"], "at": time.time()}
+        atts = next((v["attachments"] for k, v in self._plain.items() if k.startswith(f"{mid}:") and v.get("chat_id") == chat_id and v.get("attachments")), None)
+        p: Dict[str, Any] = {"chat_id": chat_id, "text": body["text"], "at": time.time(), "own": True}
         if atts:
             p["attachments"] = atts
         self._keep(_key_of(mid, e["msg"]), p)
@@ -897,7 +1164,7 @@ class E2e:
         r = await self.c.call_raw("send_message", out, timeout=timeout)
         mid = _message_id(r)
         if mid:
-            self._keep(_key_of(mid, e["msg"]), {"chat_id": args["chat_id"], "text": text, "attachments": [att], "at": time.time()})
+            self._keep(_key_of(mid, e["msg"]), {"chat_id": args["chat_id"], "text": text, "attachments": [att], "at": time.time(), "own": True})
             self._save_soon()
         return r
 
@@ -911,14 +1178,61 @@ class E2e:
 
     # -- titles (side chats) --------------------------------------------------
 
-    async def _enc_title(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    async def _enc_title(self, body: Dict[str, Any], for_chat: Optional[str] = None) -> Dict[str, Any]:
+        """A title, bound to the pair (the body's chat_id is the main chat). A side chat's title also says which
+        chat it is for, the encryption generation and a revision, so it can't be moved to another chat or
+        swapped for an older one."""
         main = self.owner_chat
-        e = await self._encrypt(main, body)
-        self._keep(_title_key(e["msg"]), {"chat_id": main, "text": str(body.get("title") or ""), "at": time.time()})
+        bind: Dict[str, Any] = {}
+        if for_chat:
+            gen = int((await self.chat_state(main)).get("generation") or 0)
+            revs = self._st.setdefault("revs", {}) if self._st else {}
+            rev = max(int(time.time() * 1000), int(revs.get(f"{for_chat}:title") or 0) + 1)
+            bind = {"for": for_chat, "field": "title", "gen": gen, "rev": rev}
+        e = await self._encrypt(main, {**body, **bind})
+        kept: Dict[str, Any] = {"chat_id": main, "text": str(body.get("title") or ""), "at": time.time()}
+        if bind:
+            kept["bind"] = bind
+        self._keep(_title_key(e["msg"]), kept)
         self._save_soon()
         return e
 
+    def _bound_to(self, p: Dict[str, Any], chat: Optional[str], gen: int) -> bool:
+        """Whether an opened title belongs where the server put it: checked against whatever it carries (titles
+        from before this format carry nothing). One made for another chat, another generation, or older than
+        one already accepted, is refused."""
+        b = p.get("bind") or {}
+        if "field" in b and b["field"] != "title":
+            return False
+        if "for" in b and (not chat or b["for"] != chat):
+            return False
+        if "gen" in b and b["gen"] != gen:
+            return False
+        if "rev" not in b or not chat:
+            return True
+        revs = self._st.setdefault("revs", {})
+        key = f"{chat}:title"
+        if int(b["rev"]) < int(revs.get(key) or 0):
+            return False
+        revs[key] = int(b["rev"])
+        return True
+
+    def title_ok(self, o: Any) -> bool:
+        """Whether this chat's title came out of the encryption and passed its checks here."""
+        return isinstance(o, dict) and self._ok_titles.get(id(o)) is o
+
+    def kept_title(self, chat: str) -> Optional[str]:
+        """The newest title of a side chat that this install decrypted and checked, or sent, at some point."""
+        best = None
+        for k, v in self._plain.items():
+            if k.startswith("t:") and (v.get("bind") or {}).get("for") == chat and v.get("text") and (best is None or v.get("at", 0) > best.get("at", 0)):
+                best = v
+        return best.get("text") if best else None
+
     async def _decrypt_titles(self, r: Any) -> None:
+        """Encrypted side-chat titles in a result (title_e2e) are opened in place. While the pair is encrypted
+        only the encrypted title counts: a plain one beside it, or instead of it, is dropped, so the server
+        can't name the owner's chats."""
         items: List[Dict[str, Any]] = []
 
         def walk(x: Any) -> None:
@@ -936,46 +1250,89 @@ class E2e:
                     walk(v)
 
         walk(r)
-        if not items or not self.owner_chat:
+        carriers: List[Dict[str, Any]] = []
+
+        def collect(x: Any) -> None:
+            if isinstance(x, list):
+                for y in x:
+                    collect(y)
+                return
+            if not isinstance(x, dict):
+                return
+            if isinstance(x.get("title"), str) and x["title"]:
+                carriers.append(x)
+            for k, v in x.items():
+                if k != "title_e2e":
+                    collect(v)
+
+        collect([r.get("chats"), r.get("chat_events")] if isinstance(r, dict) else [])
+        owner = self.owner_chat
+        if (not items and not carriers) or not owner:
             return
         try:
-            main = (await self.chat_state(self.owner_chat)).get("group_chat_id")
+            st = await self.chat_state(owner)
+            on, main, gen = bool(st.get("on")), st.get("group_chat_id"), int(st.get("generation") or 0)
         except Exception:
-            main = None
-        async with self._lock:
-            try:
-                await self._load()
-                synced = False
+            on, main, gen = await self.pair_on(), None, 0
+        opened: set = set()
+        try:
+            if items:
+                async with self._lock:
+                    try:
+                        await self._load()
+                        synced = False
+                        for o in items:
+                            key = _title_key(o["title_e2e"]["msg"])
+                            p = self._plain.get(key)
+                            if not p and main:
+                                try:
+                                    if not synced:
+                                        synced = True
+                                        await self._sync(main, False)
+                                    g = _gid(main)
+                                    if int(o["title_e2e"].get("epoch") or 0) > int(self._device.epoch(g)):
+                                        await self._sync(main, False, True)
+                                    got = self._device.process(g, _unb64(o["title_e2e"]["msg"]))
+                                    body = json.loads(bytes(got.plaintext).decode())
+                                    if got.kind != "app" or body.get("chat_id") != main:
+                                        raise RuntimeError("not this pair's")
+                                    bind = {k: body[k] for k in ("for", "field") if isinstance(body.get(k), str)}
+                                    bind.update({k: body[k] for k in ("gen", "rev") if isinstance(body.get(k), int)})
+                                    p = {"chat_id": main, "text": str(body.get("title") or ""), "at": time.time(), "bind": bind}
+                                except Exception:
+                                    p = {"chat_id": main, "text": None, "failed": "unreadable", "at": time.time()}
+                                self._keep(key, p)
+                            where = o.get("chat_id") if isinstance(o.get("chat_id"), str) else None
+                            ok = bool(p) and p.get("text") is not None and self._bound_to(p, where, gen)
+                            if on:
+                                o["title"] = p["text"] if ok else ""
+                                opened.add(id(o))
+                                if ok:
+                                    self._ok_titles[id(o)] = o
+                            elif ok and not o.get("title"):
+                                o["title"] = p["text"]
+                    finally:
+                        self._save()
+        finally:
+            if on:  # whatever happened above: in an encrypted pair nothing plain is left standing
                 for o in items:
-                    key = _title_key(o["title_e2e"]["msg"])
-                    p = self._plain.get(key)
-                    if not p and main:
-                        try:
-                            if not synced:
-                                synced = True
-                                await self._sync(main, False)
-                            g = _gid(main)
-                            if int(o["title_e2e"].get("epoch") or 0) > int(self._device.epoch(g)):
-                                await self._sync(main, False, True)
-                            got = self._device.process(g, _unb64(o["title_e2e"]["msg"]))
-                            body = json.loads(bytes(got.plaintext).decode())
-                            if got.kind != "app" or body.get("chat_id") != main:
-                                raise RuntimeError("not this pair's")
-                            p = {"chat_id": main, "text": str(body.get("title") or ""), "at": time.time()}
-                        except Exception:
-                            p = {"chat_id": main, "text": None, "failed": "unreadable", "at": time.time()}
-                        self._keep(key, p)
-                    if p and p.get("text") is not None and not o.get("title"):
-                        o["title"] = p["text"]
-            finally:
-                self._save()
+                    if id(o) not in opened:
+                        o["title"] = ""
+                for o in carriers:
+                    if id(o) not in opened:
+                        o["title"] = ""
 
     async def _on_for_send(self, chat_id: str) -> bool:
         """On or off for a send, always asked fresh (a cached "off" must not let anything go out plain right
         after the owner switches on). If the server can't say: an old "on" leads to the encrypted path, which
         needs the server too, so it fails; an old "off" is never leave to send plain, so it's refused."""
         try:
-            return bool((await self.chat_state(chat_id, fresh=True)).get("on"))
+            s = await self.chat_state(chat_id, fresh=True)
+            if s.get("held"):
+                raise HeldError()
+            return bool(s.get("on"))
+        except HeldError:
+            raise
         except Exception as e:
             last = self._known_on.get(chat_id)
             if last is None:
@@ -1029,10 +1386,18 @@ class E2e:
         """Before encryption is ready: anything sent to a chat that's encrypted (by the server's answer, or
         by the last answer saved here when the server can't say) is refused instead of going out plain."""
         if tool not in _SENDS or not self.owner_chat or args.get("e2e") or args.get("title_e2e"):
-            return await self.c.call_raw(tool, args, timeout=timeout)
+            r = await self.c.call_raw(tool, args, timeout=timeout)
+            if tool in ("read_messages", "wait_for_messages"):
+                self._seal_rows(tool, r, args.get("chat_id"))
+            return r
         chat = str(args.get("chat_id") or self.owner_chat)  # edits, new side chats, jobs: the owner's switch
         try:
-            on: Optional[bool] = bool((await self.chat_state(chat, fresh=True)).get("on"))
+            st = await self.chat_state(chat, fresh=True)
+            if st.get("held"):
+                raise HeldError()
+            on: Optional[bool] = bool(st.get("on"))
+        except HeldError:
+            raise
         except Exception as e:
             on = self._known_on.get(chat)
             if on is None:
@@ -1088,7 +1453,7 @@ class E2e:
         if tool == "set_chat_title" and args.get("chat_id"):
             async def enc_title():
                 rest = {k: v for k, v in args.items() if k != "title"}
-                rest["title_e2e"] = await self._enc_title({"title": str(args.get("title") or "")})
+                rest["title_e2e"] = await self._enc_title({"title": str(args.get("title") or "")}, str(args["chat_id"]))
                 return await c.call_raw(tool, rest, timeout=timeout)
 
             return await self._titled(tool, args, enc_title, timeout)
@@ -1096,9 +1461,15 @@ class E2e:
             r = await c.call_raw(tool, args, timeout=timeout)
             try:
                 await self._decrypt_result(r, args.get("chat_id"))
-                await self._decrypt_titles(r)
             except Exception as e:
                 logger.warning("bluechatbox e2e: couldn't decrypt: %s", e)
+            finally:
+                if tool != "list_owner_chats":
+                    self._seal_rows(tool, r, args.get("chat_id"))  # also when decrypting failed
+            try:
+                await self._decrypt_titles(r)
+            except Exception as e:
+                logger.warning("bluechatbox e2e: couldn't decrypt titles: %s", e)
             return r
         return await c.call_raw(tool, args, timeout=timeout)
 

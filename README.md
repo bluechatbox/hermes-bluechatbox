@@ -33,6 +33,7 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - `hermes bluechatbox status` shows whether it is connected and whether BlueChatBox accepts its sign-in.
 - `hermes bluechatbox disconnect` forgets the sign-in on this computer. To delete the agent itself,
   use Settings → AI agents in BlueChatBox.
+- `hermes bluechatbox encryption accept-off`: when BlueChatBox shows encryption as off but your app couldn't send its signed confirmation, let this computer send unencrypted again.
 
 ## What works
 
@@ -87,6 +88,11 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
 
 When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running Hermes, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
 - **One switch for all your chats with your agent:** turning it on or off applies to the main chat and every side chat, including new ones.
+- **Only you turn it off.** When you switch encryption off, your app sends your agent a signed confirmation inside the encrypted chat. Without it, this plugin keeps treating the chat as encrypted and sends nothing unencrypted, whatever the server says. If no device of yours can send it (an older app, or every device was replaced), run `hermes bluechatbox encryption accept-off` on the computer running Hermes.
+- **Only your apps decide which devices are in.** Your BlueChatBox apps start the encrypted chat and add or remove your devices. This plugin never starts one and never adds a device, so nothing the server lists can be let in from here. A new phone or browser can read the chat once one of your other devices has opened it.
+- **Only encrypted messages count.** While encryption is on, your agent acts only on messages it decrypted itself. An unencrypted message that shows up in the chat is skipped, and the agent says so once.
+- **Your taps are encrypted too.** Stopping a task, deleting or clearing a chat, and your reactions reach your agent encrypted from your own device while encryption is on. This needs an up-to-date BlueChatBox app.
+- **Titles count only when encrypted.** While encryption is on, a side chat's title that arrives unencrypted, or was made for another chat, is ignored. If you sign in on a new device and encryption starts afresh, your agent sends each side chat's title again, encrypted for the new device.
 - **Encrypted:** message text, photos and files, buttons and task cards, and side-chat titles.
 - **Not hidden from the server:** who talks to whom and when, and how big messages and files are.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what Hermes sends to its model.

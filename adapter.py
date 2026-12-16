@@ -304,6 +304,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._e2e: Optional[e2e_mod.E2e] = None  # end-to-end encryption, when the owner's account has it
         self._resync_busy = False
         self._resynced: set = set()  # chat|since switches already handled
+        self._plain_skips: Dict[str, float] = {}  # when the "arrived without encryption" line was last sent, by chat
         self._last_out: Dict[str, float] = {}  # chat -> when the agent last posted there
         self._last_mid: Dict[str, str] = {}  # chat -> the agent's latest text message there
         # chat -> the streamed reply in progress: {"mid", "shown" (text on screen), "at", "pending" (final edit task)}
@@ -394,7 +395,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not self._client:
             return
         e = e2e_mod.E2e(self._client, self._state, state_dir() / "e2e", self._save)
-        e.on_devices_added = lambda: asyncio.ensure_future(self._resend_titles())
+        e.is_pair_chat = self._is_owner_chat
 
         def ready() -> None:  # encryption became ready later (E2e retries in the background)
             self._e2e = e
@@ -433,7 +434,18 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 if not await e.prepare_resync():
                     continue  # not in the new group yet: the owner's app adds us; tried again later
                 if self._side_on:
+                    # Titles this agent already held from before the switch are sent again in the new mode. Once
+                    # encrypted, a plain title from the server no longer counts, and after a restart from a new
+                    # device the old encrypted title can't be opened in the new group: so held or kept titles fill in.
+                    held = {cid: str(c["title"]) for cid, c in self._chats.items() if not c.get("is_main") and c.get("title")}
                     await self._refresh_chats()
+                    if it.get("on"):
+                        for cid, c in self._chats.items():
+                            if c.get("is_main") or (c.get("title") and e.title_ok(c)):
+                                continue
+                            t = held.get(cid) or e.kept_title(cid)
+                            if t:
+                                c["title"] = t
                     await self._resend_titles()
                 for t in list(self._tracks.values()):
                     if t.get("card") and not t.get("done") and not t.get("stopped"):
@@ -520,16 +532,20 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         ra = (self._state or {}).get("reactions_after")
         if isinstance(ra, int):
             args["reactions_after"] = ra
-        if self._side_on:
+        if self._side_on or self._e2e:  # Stop, Clear and reactions reach an encrypted chat as events
             args["include_chat_events"] = True
             ce = (self._state or {}).get("chat_events_after")
             if isinstance(ce, int):
                 args["chat_events_after"] = ce
         return args
 
-    async def _on_reaction(self, x: Dict[str, Any]) -> None:
+    async def _on_reaction(self, x: Dict[str, Any], verified: bool = False) -> None:
         """Your owner reacted to a message: pass it to the agent as feedback it can answer or ignore."""
         s = self._state or {}
+        # In an encrypted chat a reaction counts only when the owner's device sent it encrypted (an owner action
+        # of kind "reaction"): the plain one could be made up by the server.
+        if not verified and self._e2e and await self._e2e.pair_on():
+            return
         cid = str(x.get("chat_id") or "")
         user = x.get("user") or {}
         target = str(x.get("message_id") or "")
@@ -605,6 +621,26 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if not self._is_owner_chat(cid) or not sid or sid != s.get("owner_user_id") or sender.get("is_agent"):
             self._persist_cursor()
             return
+        # In an encrypted chat only a message decrypted here counts: a plain one there isn't the owner's word.
+        e = self._client.e2e if self._client else None
+        sealed = bool(e) and await e.pair_on()
+        if e and not await e.inbound_ok(m):
+            logger.warning("[%s] Skipped an unencrypted message in an encrypted chat (%s)", self.name, mid)
+            if time.time() - self._plain_skips.get(cid, 0) > 3600:
+                self._plain_skips[cid] = time.time()
+                try:
+                    await self._send_text(cid, "A message here arrived without encryption, so I didn't read it. If it was yours "
+                                               "(sent just before encryption was turned on), please send it again.", None)
+                except Exception:
+                    pass
+            self._persist_cursor()
+            return
+        if sealed:
+            # Which button was tapped travels outside the encryption: it counts only when the decrypted text is that
+            # button's own reply, and the choice is read from the text.
+            m.pop("button_index", None)
+            if re.sub(r"\s+", " ", str(m.get("content") or "")).strip().lower() not in ("move", "stay here"):
+                m.pop("answered_button", None)
 
         self._last_inbound[cid] = mid
         self._typing_quiet_until.pop(cid, None)
@@ -706,8 +742,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             r = await self._client.call("read_messages", {"chat_id": cid, "limit": 100})
         except Exception:
             return None, None, False
+        e = self._client.e2e if self._client else None
+        sealed = bool(e) and await e.pair_on()
         for x in (r or {}).get("messages") or []:
             if str(x.get("id")) == message_id:
+                if sealed and not e.was_opened(x):
+                    return None, None, False
                 body, items = parse_attachments(str(x.get("content") or ""))
                 body = re.sub(r"\s+", " ", body).strip()
                 if not body:
@@ -1153,7 +1193,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         try:
             await self._client.call("set_capabilities", {
                 "side_chats": True, "scheduled": False, "long_tasks": True,
-                "plugin": "hermes-bluechatbox", "plugin_version": PLUGIN_VERSION,
+                "plugin": "hermes-bluechatbox", "plugin_version": PLUGIN_VERSION, "e2e_signed_off": True,
             }, timeout=20)
         except Exception as e:  # a server without set_capabilities
             logger.debug("[%s] set_capabilities: %s", self.name, e)
@@ -1275,8 +1315,45 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.warning("[%s] Session reset failed: %s", self.name, e)
 
+    # What the owner does in the app (stop a task, delete or clear a chat, change the new-chats setting, react)
+    # reaches the agent as an event. In an encrypted chat with the owner, such an event counts only when the
+    # owner's device sent it encrypted ("owner.action"): the plain one is ignored.
+    _OWNER_ACTIONS = ("task.stop", "chat.deleted", "chat.cleared", "settings.changed", "reaction")
+
     async def _on_chat_event(self, ev: Dict[str, Any]) -> None:
         kind = str(ev.get("type") or "")
+        e = self._client.e2e if self._client else None
+        if kind == "owner.action":
+            a = await e.open_action(ev.get("action_e2e")) if e else None
+            if not a or str(a.get("kind")) not in self._OWNER_ACTIONS:
+                logger.warning("[%s] An owner action that couldn't be verified was ignored", self.name)
+                return
+            main = (self._state or {}).get("owner_chat_id")
+            if a["kind"] == "reaction":
+                rc = a.get("chat") if isinstance(a.get("chat"), str) and self._is_owner_chat(a["chat"]) else None
+                if not rc or not isinstance(a.get("message_id"), str) or not isinstance(a.get("emoji"), str):
+                    return
+                return await self._on_reaction({
+                    "chat_id": rc, "message_id": a["message_id"], "emoji": a["emoji"],
+                    "action": "removed" if a.get("action") == "removed" else "added",
+                    "user": {"user_id": (self._state or {}).get("owner_user_id")}, "created_at": datetime.now(tz=timezone.utc).isoformat(),
+                }, verified=True)
+            chat = a.get("chat") if isinstance(a.get("chat"), str) and self._is_owner_chat(a["chat"]) and a["chat"] != main else None
+            if a["kind"] in ("chat.deleted", "chat.cleared") and not chat and a.get("chat") != main:
+                return
+            # Only the fields each action has, taken from inside the encryption.
+            ev = {"type": a["kind"]}
+            if a["kind"] == "chat.deleted":
+                ev["chat_id"] = chat
+            elif a["kind"] == "chat.cleared":
+                ev["chat_id"] = chat or main
+            for k in ("message_id", "new_chats"):
+                if isinstance(a.get(k), str):
+                    ev[k] = a[k]
+            kind = a["kind"]
+        elif kind in self._OWNER_ACTIONS and e and await e.pair_on():
+            logger.info("[%s] Ignored a plain %s event in an encrypted chat", self.name, kind)
+            return
         logger.info("[%s] Chat event %s", self.name, kind)
         cid = str(ev.get("chat_id") or "")
         side = self._side()

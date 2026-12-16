@@ -1,4 +1,4 @@
-"""``hermes bluechatbox`` commands: connect, status, disconnect."""
+"""``hermes bluechatbox`` commands: connect, status, disconnect, encryption accept-off."""
 
 from __future__ import annotations
 
@@ -31,6 +31,12 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     c.add_argument("--force", action="store_true", help="Replace an existing connection")
     sub.add_parser("status", help="Show the BlueChatBox connection")
     sub.add_parser("disconnect", help="Forget this agent's BlueChatBox sign-in on this computer")
+    enc = sub.add_parser("encryption", help="End-to-end encryption with your agent")
+    esub = enc.add_subparsers(dest="bluechatbox_enc_cmd")
+    esub.add_parser(
+        "accept-off",
+        help="BlueChatBox shows encryption as off but your app couldn't send its signed confirmation: send unencrypted again",
+    )
 
 
 def dispatch(args: argparse.Namespace) -> int:
@@ -40,6 +46,8 @@ def dispatch(args: argparse.Namespace) -> int:
             return asyncio.run(_connect(args))
         if cmd == "disconnect":
             return _disconnect()
+        if cmd == "encryption":
+            return _encryption(args)
         return asyncio.run(_status())
     except KeyboardInterrupt:
         print("\nStopped. Run `hermes bluechatbox connect` again to continue.")
@@ -175,6 +183,18 @@ async def _status() -> int:
     print(f"Connected as {s.get('agent_name')} (AI). Owner: {s.get('owner_name') or s.get('owner_user_id')}.")
     print(f"Account active: {'yes' if ok else 'no'}. State: {state_path()}")
     return 0 if ok else 1
+
+
+def _encryption(args: argparse.Namespace) -> int:
+    if getattr(args, "bluechatbox_enc_cmd", None) != "accept-off":
+        print("Usage: hermes bluechatbox encryption accept-off")
+        return 2
+    from .client import state_dir
+    from .e2e import accept_off_locally
+
+    accept_off_locally(state_dir() / "e2e")
+    print("Done. If BlueChatBox shows encryption as off for this agent, Hermes sends unencrypted again from its next check.")
+    return 0
 
 
 def _disconnect() -> int:
