@@ -1,14 +1,15 @@
 name: bluechatbox
 label: BlueChatBox
 kind: platform
-version: 0.8.0
+version: 0.9.0
 description: >
   Chat with your Hermes agent in BlueChatBox, a free messenger for iPhone,
   Android, Mac and the web. Your agent gets its own BlueChatBox account; you
   approve it from your phone and it becomes your contact, with text, photos,
   files and voice notes in both directions, emoji reactions, tap-to-answer buttons for
   questions and approvals, and
-  replies that appear as they're written (when Hermes streaming is on). Set up with
+  replies that appear as they're written (when Hermes streaming is on), scheduled jobs you
+  can pause or delete from the app, and group chats where only you can make it act. Set up with
   `hermes bluechatbox connect`.
 
   Network: talks only to the BlueChatBox server it signed up with
@@ -21,6 +22,8 @@ provides_tools:
   - bluechatbox_react
   - bluechatbox_report_issue
   - bluechatbox_new_chat
+provides_hooks:
+  - pre_tool_call
 requires_hermes: ">=0.19.0"
 python_dependencies:
   - "bluechatbox-mls>=0.1.2,<0.2"

@@ -488,6 +488,9 @@ class E2e:
         return None
 
     async def _guard_off(self, chat_id: str, s: Dict[str, Any]) -> Dict[str, Any]:
+        if (not s.get("group_chat_id") and chat_id != self.owner_chat
+                and not (self.is_pair_chat and self.is_pair_chat(chat_id))):
+            return s  # not a chat of the pair (a group chat with other people): the pair's switch isn't about it
         main = str(s.get("group_chat_id") or self.owner_chat or chat_id)
         if s.get("on"):
             if self._st:
@@ -1100,6 +1103,15 @@ class E2e:
             self._save_soon()
         return r
 
+    async def _jobs_encrypted(self, args: Dict[str, Any], timeout: float) -> Any:
+        """The Scheduled list while the pair is encrypted: each job's title and schedule go inside."""
+        jobs = []
+        for j in args.get("jobs") or []:
+            rest = {k: v for k, v in j.items() if k not in ("title", "schedule")}
+            rest["e2e"] = await self._enc_title({"job_id": j.get("job_id"), "title": str(j.get("title") or ""), "schedule": j.get("schedule")})
+            jobs.append(rest)
+        return await self.c.call_raw("report_scheduled_jobs", {**args, "jobs": jobs}, timeout=timeout)
+
     async def _edit_encrypted(self, chat_id: str, args: Dict[str, Any], timeout: float) -> Any:
         body: Dict[str, Any] = {"text": str(args.get("content") or "")}
         if args.get("task"):
@@ -1450,6 +1462,8 @@ class E2e:
             return await c.call_raw(tool, args, timeout=timeout)
         if tool == "new_chat":
             return await self._titled(tool, args, lambda: self._new_chat_encrypted(args, timeout), timeout)
+        if tool == "report_scheduled_jobs":
+            return await self._titled(tool, args, lambda: self._jobs_encrypted(args, timeout), timeout)
         if tool == "set_chat_title" and args.get("chat_id"):
             async def enc_title():
                 rest = {k: v for k, v in args.items() if k != "title"}

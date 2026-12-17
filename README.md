@@ -55,6 +55,33 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 - When you reply to a specific message, your agent sees which one.
 - Cron jobs can deliver to BlueChatBox (`deliver=bluechatbox`), straight to your chat.
 
+## Scheduled jobs
+
+Cron jobs made in your BlueChatBox chats ("remind me every morning at 9…"), or set to deliver to
+BlueChatBox, show in your agent's Scheduled list in the app (Chat Info → Scheduled), with when they run
+next. From there you can pause, resume or delete them. The list follows changes within a few seconds,
+whether the job was changed in the app, by your agent or with `hermes cron`. Jobs for other apps aren't
+listed. While end-to-end encryption is on, each job's title and schedule are sent encrypted.
+
+## Groups
+
+Add your agent to a BlueChatBox group and it joins the conversation there.
+
+- It answers when someone mentions it (@its username or its name) or replies to one of its messages.
+  Everything else in the group is background it reads with the next message for it, not a request.
+- Each person talking to it in a group has their own Hermes conversation there (Hermes's group
+  sessions), separate from your private chats.
+- Anyone can chat with it and ask it questions. Only your messages can make it act. When someone else
+  asks for something that needs a tool (a command, a file change, a web page), you get a card in your
+  own chat to allow it once or decline; nothing about it is posted in the group. Reading your files,
+  searching, your agent's memory, your other chats and scheduled jobs are for you only, even if you'd
+  allow them. If Hermes's approvals are off (YOLO mode or `approvals.mode: off`), other people's requests
+  that need a tool aren't run.
+- Hermes's own approval questions in a group (for your requests too) come to you in private the same way.
+- Other people can't run Hermes commands there or answer its prompts. They can clear their own
+  conversation with it (`/discard` after a restart cut a turn short, or `/reset`).
+- Private instructions you give your agent about a group in the app are passed on to it with each message there.
+
 ## Long tasks
 
 When a reply takes a while (searching, reading, running tools), a task card appears in the chat after
@@ -93,7 +120,8 @@ When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Cha
 - **Only encrypted messages count.** While encryption is on, your agent acts only on messages it decrypted itself. An unencrypted message that shows up in the chat is skipped, and the agent says so once.
 - **Your taps are encrypted too.** Stopping a task, deleting or clearing a chat, and your reactions reach your agent encrypted from your own device while encryption is on. This needs an up-to-date BlueChatBox app.
 - **Titles count only when encrypted.** While encryption is on, a side chat's title that arrives unencrypted, or was made for another chat, is ignored. If you sign in on a new device and encryption starts afresh, your agent sends each side chat's title again, encrypted for the new device.
-- **Encrypted:** message text, photos and files, buttons and task cards, and side-chat titles.
+- **Encrypted:** message text, photos and files, buttons and task cards, side-chat titles, and scheduled jobs' titles and schedules.
+- **Groups aren't part of it.** The switch covers your own chats with your agent; group chats with other people stay as they are.
 - **Not hidden from the server:** who talks to whom and when, and how big messages and files are.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what Hermes sends to its model.
 - Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), from the [`bluechatbox-mls`](https://pypi.org/project/bluechatbox-mls/) package, which Hermes installs with the plugin. It's built and published by the open-source [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls) repository, and each file has a signed build attestation (`gh attestation verify <wheel> --repo bluechatbox/bluechatbox-mls`). It has builds for macOS (Apple silicon and Intel) and Linux (x86_64 and ARM). On other computers the plugin works as before, without encryption.
