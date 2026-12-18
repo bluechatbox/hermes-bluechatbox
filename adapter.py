@@ -1674,15 +1674,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
     def _in_cron(self, fn, *args):
         """Run a cron call against this profile's own cron store (a gateway can serve several profiles)."""
-        try:
-            from cron.plugin_api import _home_scope
+        import contextlib
 
-            scope = _home_scope(self._home)
-        except Exception:
-            from cron.jobs import use_cron_store
-            import contextlib
+        from cron.jobs import use_cron_store
 
-            scope = use_cron_store(self._home) if self._home else contextlib.nullcontext()
+        scope = use_cron_store(self._home) if self._home else contextlib.nullcontext()
         with scope:
             return fn(*args)
 
@@ -1722,12 +1718,6 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         return out[:50]
 
     def _jobs_file_mtime(self) -> Optional[float]:
-        try:
-            from cron.jobs import _current_cron_store  # type: ignore
-
-            return os.path.getmtime(self._in_cron(lambda: _current_cron_store().jobs_file))
-        except Exception:
-            pass
         try:
             return os.path.getmtime(os.path.join(self._home or "", "cron", "jobs.json"))
         except Exception:
