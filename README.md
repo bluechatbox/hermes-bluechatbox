@@ -72,12 +72,15 @@ Add your agent to a BlueChatBox group and it joins the conversation there.
 - Each person talking to it in a group has their own Hermes conversation there (Hermes's group
   sessions), separate from your private chats.
 - Anyone can chat with it and ask it questions. Only your messages can make it act. When someone else
-  asks for something that needs a tool (a command, a file change, a web page), you get a card in your
-  own chat to allow it once or decline; nothing about it is posted in the group. Reading your files,
-  searching, your agent's memory, your other chats and scheduled jobs are for you only, even if you'd
-  allow them. If Hermes's approvals are off (YOLO mode or `approvals.mode: off`), other people's requests
-  that need a tool aren't run.
-- Hermes's own approval questions in a group (for your requests too) come to you in private the same way.
+  asks for something that needs a tool (a command, a file change, a web page), Hermes asks for approval
+  with its usual approval card, posted in the group, and only you can answer it: the plugin sets
+  Hermes's `group_allow_admin_from` to your BlueChatBox user id unless you've set it yourself. You also
+  get a short private message saying a card is waiting; it's only a notice, and answers happen on the
+  card. Hermes decides every approval; the plugin never answers one. Reading your files, searching,
+  your agent's memory, your other chats and scheduled jobs are for you only, even if you'd allow them.
+  If Hermes's approvals are off (YOLO mode or `approvals.mode: off`), other people's requests that need
+  a tool aren't run.
+- Hermes's own approval questions in a group (for your requests too) appear in the group as the same card.
 - Other people can't run Hermes commands there or answer its prompts. They can clear their own
   conversation with it (`/discard` after a restart cut a turn short, or `/reset`).
 - Private instructions you give your agent about a group in the app are passed on to it with each message there.

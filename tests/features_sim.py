@@ -30,13 +30,11 @@ OWNER, ME, GUEST, GROUP, MAIN = "owner-1", "agent-1", "guest-1", "group-1", "mai
 
 class Client:
     e2e = None
-    def __init__(self): self.calls, self.ask = [], {"decision": "pending", "request_id": "req-1"}; self.seq = 0
+    def __init__(self): self.calls = []; self.seq = 0
     async def call(self, name, args, timeout=60.0):
         self.calls.append((name, dict(args)))
         if name == "send_message":
             self.seq += 1; return {"message": {"id": f"m{self.seq}"}}
-        if name == "ask_owner":
-            return dict(self.ask)
         if name == "read_messages":
             return {"messages": []}
         return {}
@@ -129,41 +127,52 @@ async def main():
     ok(groups.pre_tool_call("terminal", {"command": "ls"})["action"] == "block", "approvals off in Hermes: someone else's command is blocked")
     groups._approvals_bypassed = lambda: False
 
-    # --- groups: the approval goes to the owner --------------------------------------------------------
-    groups._PENDING.clear()
-    groups.pre_tool_call("terminal", {"command": "echo hi"})
-    r = await a.send_exec_approval(GROUP, "<terminal> (plugin approval rule)", "sk-1", request_id="h1")
-    ask = a._client.named("ask_owner")[-1]
-    ok(r.success and ask["requester_id"] == GUEST and ask["tool"] == "terminal" and ask["summary"] == "terminal: echo hi",
-       "the question goes to the owner with ask_owner, naming who asked and what")
-    ok(ask["destructive"] is True and "confirm" not in ask, "a command is destructive (allowed once only)")
-    ok(not [s for s in a._client.named("send_message") if "approve" in s["content"].lower()], "nothing about it is posted in the group")
-    await a._on_chat_event({"type": "action.decided", "request_id": "req-1", "decision": "allowed"})
-    ok(resolved[-1] == ("sk-1", "once", "h1"), "the owner's yes runs it once")
-    r = await a.send_exec_approval(GROUP, "echo hi", "sk-1", request_id="h2")
-    ok(resolved[-1] == ("sk-1", "once", "h2") and len(a._client.named("ask_owner")) == 1,
-       "Hermes's own check of the same command needs no second card")
-    groups.pre_tool_call("write_file", {"path": "/tmp/x"})
-    a._client.ask = {"decision": "pending", "request_id": "req-2"}
-    await a.send_exec_approval(GROUP, "x", "sk-1", request_id="h3")
-    await a._on_chat_event({"type": "action.decided", "request_id": "req-2", "decision": "declined"})
-    ok(resolved[-1][1] == "deny", "the owner's no blocks it")
-    groups.pre_tool_call("write_file", {"path": "/tmp/y"})
-    a._client.ask = {"decision": "pending", "request_id": "req-3"}
-    await a.send_exec_approval(GROUP, "y", "sk-1", request_id="h4")
-    await a._on_chat_event({"type": "action.expired", "request_id": "req-3"})
-    ok(resolved[-1][1] == "deny", "no answer in time blocks it")
-    groups.pre_tool_call("write_file", {"path": "/tmp/z"})
-    a._client.ask = {"decision": "allowed"}
-    await a.send_exec_approval(GROUP, "z", "sk-1", request_id="h5")
-    ok(resolved[-1] == ("sk-1", "once", "h5"), "already allowed by the owner (\"always\" on their side): runs once")
-    groups._TURNS["sk-own"] = {"user_id": OWNER, "at": 0}
-    a._client.ask = {"decision": "allowed", "reason": "owner"}
-    await a.send_exec_approval(GROUP, "rm -rf /tmp/q", "sk-own", request_id="h6")
-    ok(a._client.named("ask_owner")[-1].get("confirm") is True and resolved[-1][1] == "deny",
-       "the owner's own risky command in a group is confirmed in private (an old server can't: not run)")
+    # --- groups: Hermes's approval card in the group; Hermes decides -----------------------------------
+    taps = []
+    def card(session_key, choice, request_id, actor_id=None, admin_ids=(), extra=None, admitted=True):
+        taps.append((session_key, choice, request_id, actor_id)); return 1
+    refusals = {}
+    def refusal(session_key, actor_id, admin_ids=(), request_id=None, extra=None, choice=None, admitted=True):
+        return refusals.get(actor_id)
+    sys.modules["approval.gate"].resolve_gateway_approval_card = card
+    import gateway.approval_actor as actor
+    real_refusal = actor.approval_refusal
+    actor.approval_refusal = refusal
+    groups._TURNS["sk-1"] = {"user_id": GUEST, "name": "Bob", "at": 0}
+    a._group(GROUP)
+    ok(a.config.extra.get("group_allow_admin_from") == [OWNER], "groups: only the owner may answer Hermes's prompts (Hermes's own setting)")
+    from gateway.platforms.base import ExecApprovalPrompt
+    before = len(a._client.named("send_message"))
+    r = await a._send_exec_approval_prompt(ExecApprovalPrompt(
+        chat_id=GROUP, session_key="sk-1", text="Approve terminal: echo hi?", command="echo hi", description="",
+        smart_denied=False, request_id="h1", actions=[("Allow once", "once", "primary"), ("Deny", "deny", "danger")]))
+    sent = a._client.named("send_message")[before:]
+    ok(r.success and sent[0]["chat_id"] == GROUP and [b["label"] for b in sent[0]["buttons"]] == ["Allow once", "Deny"],
+       "Hermes's own prompt is posted in the group with its own choices")
+    ok(len(sent) == 2 and sent[1]["chat_id"] == MAIN and "Bob" in sent[1]["content"] and "buttons" not in sent[1],
+       "the owner gets a private notice, with no buttons (notification only)")
+    ok(not resolved and not taps, "nothing is answered by the plugin")
+    mid = r.message_id
+    refusals[GUEST] = "Bob"
+    a.events.clear()
+    await a._on_group_message(msg("Allow once", sender=GUEST, answered_button=mid, button_index=0), GROUP, "t1", GUEST,
+                              {"user_id": GUEST, "name": "Bob"})
+    ok(not taps and not a.events, "a guest's tap is refused by Hermes's check and never reaches the agent")
+    again = a._client.named("send_message")[-1]
+    ok(again["chat_id"] == GROUP and again.get("buttons") and mid not in a._cards and len(a._cards) == 1,
+       "after a refused tap the same card is posted again (a card takes one answer)")
+    mid = next(iter(a._cards))
+    await a._on_group_message(msg("Allow once", sender=OWNER, name="Ann", answered_button=mid, button_index=0), GROUP, "t2", OWNER,
+                              {"user_id": OWNER, "name": "Ann"})
+    ok(taps == [("sk-1", "once", "h1", OWNER)] and not a.events, "the owner's tap goes to Hermes (resolve_gateway_approval_card, with who tapped)")
     r = await a.send_exec_approval(MAIN, "ls", "sk-main", request_id="h7")
     ok(not r.success, "the owner's own chats keep Hermes's usual approval prompt")
+    actor.approval_refusal = real_refusal
+    auth = {"approvers": ["*"], "chat_type": "group", "requester_id": GUEST}
+    ok(actor.may_answer(auth, OWNER, extra=a.config.extra, commands=("approve",)) and
+       not actor.may_answer(auth, GUEST, extra=a.config.extra, commands=("approve",)),
+       "Hermes's own rule: the owner may approve in the group, the guest who asked may not")
+    a.events.clear()
 
     # --- scheduled jobs ------------------------------------------------------------------------------
     jobs = [

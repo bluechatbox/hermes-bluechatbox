@@ -321,7 +321,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._groups: Dict[str, Dict[str, Any]] = {}
         self._finalized: Dict[str, str] = {}  # streamed reply -> the text of its final edit (sent or on its way)
         self._me: Dict[str, str] = {}  # the agent's own BlueChatBox user id, username and name
-        self._asks: Dict[str, Dict[str, Any]] = {}  # ask_owner request id -> the Hermes approval it answers
+        self._cards: Dict[str, Dict[str, Any]] = {}  # approval card message id -> the Hermes prompt it shows
         # Scheduled jobs: what was last reported, and when cron's file last changed.
         self._jobs_sig: Optional[str] = None
         self._jobs_sent_at = 0.0
@@ -1412,9 +1412,6 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             logger.info("[%s] Ignored a plain %s event in an encrypted chat", self.name, kind)
             return
         logger.info("[%s] Chat event %s", self.name, kind)
-        if kind in ("action.decided", "action.expired"):
-            await self._on_owner_answer(ev, kind)
-            return
         if kind in ("job.pause", "job.resume", "job.delete"):
             await self._job_event(kind, str(ev.get("job_id") or ""), ev.get("move_to_chat_id"))
             return
@@ -1467,6 +1464,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                     allowed = extra["group_allowed_chats"] = [] if not allowed else list(_as_list(allowed))
                 if cid not in allowed:
                     allowed.append(cid)
+                # Who may answer Hermes's approval prompts and run commands in groups: Hermes's own setting,
+                # filled in with the owner unless it's already set.
+                owner = (self._state or {}).get("owner_user_id")
+                if owner and not extra.get("group_allow_admin_from"):
+                    extra["group_allow_admin_from"] = [owner]
             if self._state is not None:
                 known = [x for x in (self._state.get("groups") or []) if isinstance(x, str)]
                 if cid not in known:
@@ -1498,6 +1500,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if m.get("chat_name") or m.get("chat_title"):
             g["name"] = str(m.get("chat_name") or m.get("chat_title"))
         from_owner = sid == s.get("owner_user_id")
+        if m.get("answered_button") and await self._card_tap(m, cid, sid):
+            return
         text, items = parse_attachments(str(m.get("content") or ""))
         if not text and not items:
             return
@@ -1586,9 +1590,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             reply_to_author_name=reply_author, reply_to_is_own_message=reply_is_own, timestamp=ts,
         ))
 
-    # Approvals in groups: Hermes asks before a tool runs for someone other than the owner (groups.py), and
-    # before risky commands. In a group that question goes to the owner as a card in their own chat
-    # (BlueChatBox's ask_owner), never to the group. Other chats keep Hermes's usual prompt with buttons.
+    # Approvals in groups. Hermes decides every approval: the plugin only shows Hermes's own prompt as a card
+    # with buttons in the group where the request was made, and passes each tap to Hermes
+    # (approval.gate.resolve_gateway_approval_card, with the tapper's id), which checks who may answer
+    # (in a group, the owner: see _group_admins) and settles it. The owner also gets a short private notice
+    # that a card is waiting; that notice can't answer anything. In the owner's own chats Hermes's usual
+    # typed prompt is unchanged.
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
@@ -1596,68 +1603,96 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if str(chat_id) not in self._groups or not self._client:
             return SendResult(success=False, error="Not supported")  # Hermes sends its usual /approve prompt
-        rec = groups_mod.take_pending(session_key)
-        if rec is None and groups_mod.recently_allowed(session_key, command):
-            self._resolve(session_key, request_id, "once")  # Hermes's own check of a command the owner just allowed
-            return SendResult(success=True)
-        turn = (rec or {}).get("requester") or groups_mod.turn_for(session_key) or {}
-        owner = (self._state or {}).get("owner_user_id") or ""
-        from_owner = bool(turn.get("user_id")) and turn.get("user_id") == owner
-        tool = (rec or {}).get("tool") or "terminal"
-        cmd = (rec or {}).get("command") or str(command or "")
-        summary = (rec or {}).get("summary") or (f"{tool}: {command}" if command else tool)
-        details = summary if not description else f"{summary}\n\n{description}"
-        short = summary if len(summary) <= 300 else summary[:270] + f"… (+{len(summary) - 270} more characters)"
-        args: Dict[str, Any] = {
-            "chat_id": str(chat_id), "requester_id": turn.get("user_id") or None, "tool": tool,
-            "summary": short, "details": details[:4000], **groups_mod.tool_kind(tool, cmd),
-        }
-        if from_owner:
-            args["confirm"] = True  # the owner's own request in a group: confirm in private, not in the group
-        args = {k: v for k, v in args.items() if v is not None}
-        try:
-            r = await self._client.call("ask_owner", args, timeout=30)
-        except Exception as e:
-            logger.warning("[%s] ask_owner failed: %s", self.name, e)
-            self._resolve(session_key, request_id, "deny", "Your owner couldn't be asked.")
-            return SendResult(success=True)
-        decision = str((r or {}).get("decision") or "")
-        if decision == "allowed" and from_owner and (r or {}).get("reason") == "owner":
-            decision = "declined"  # an older server that can't show a confirm card: don't run it unconfirmed
-        if decision == "allowed":
-            groups_mod.note_allowed(session_key, cmd)
-            self._resolve(session_key, request_id, "once")
-        elif decision == "pending" and (r or {}).get("request_id"):
-            self._asks[str(r["request_id"])] = {"session_key": session_key, "request_id": request_id, "command": cmd, "at": time.time()}
-            if len(self._asks) > 200:
-                for k in sorted(self._asks, key=lambda k: self._asks[k]["at"])[:100]:
-                    self._asks.pop(k, None)
-        else:
-            self._resolve(session_key, request_id, "deny", "Your owner declined.")
-        return SendResult(success=True)
+        return await super().send_exec_approval(
+            chat_id, command, session_key, description=description, metadata=metadata,
+            allow_permanent=allow_permanent, allow_session=allow_session, smart_denied=smart_denied,
+            request_id=request_id, **kwargs,
+        )
 
     async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
-        # Declares that this adapter renders approvals itself (see send_exec_approval); never reached there.
-        return SendResult(success=False, error="Not supported")
-
-    def _resolve(self, session_key: str, request_id: Optional[str], choice: str, reason: Optional[str] = None) -> None:
+        """Hermes's approval prompt as a card in the group: its text, one button per choice Hermes offers."""
+        cid = str(getattr(prompt, "chat_id", "") or "")
+        if cid not in self._groups or not self._client:
+            return SendResult(success=False, error="Not supported")
+        actions = list(getattr(prompt, "actions", None) or [])
+        buttons = [{"label": str(label)[:40], "reply": str(label)[:40]} for label, _choice, _style in actions][:6]
         try:
-            from approval.gate import resolve_gateway_approval
-
-            resolve_gateway_approval(session_key, choice, reason=reason, request_id=request_id)
+            mid = await self._send_text(cid, str(prompt.text), None, buttons)
         except Exception as e:
-            logger.warning("[%s] Couldn't settle an approval: %s", self.name, e)
+            return SendResult(success=False, error=str(e)[:200])
+        if not mid:
+            return SendResult(success=False, error="The card wasn't sent")
+        self._cards[mid] = {
+            "chat": cid, "session_key": prompt.session_key, "request_id": getattr(prompt, "request_id", None),
+            "choices": [(str(label)[:40], choice) for label, choice, _style in actions][:6], "at": time.time(),
+            "text": str(prompt.text), "buttons": buttons,
+        }
+        if len(self._cards) > 200:
+            for k in sorted(self._cards, key=lambda k: self._cards[k]["at"])[:100]:
+                self._cards.pop(k, None)
+        await self._notify_owner_of_card(cid, prompt)
+        return SendResult(success=True, message_id=mid)
 
-    async def _on_owner_answer(self, ev: Dict[str, Any], kind: str) -> None:
-        ask = self._asks.pop(str(ev.get("request_id") or ""), None)
-        if not ask:
-            return
-        if kind == "action.decided" and ev.get("decision") == "allowed":
-            groups_mod.note_allowed(ask["session_key"], ask.get("command") or "")
-            self._resolve(ask["session_key"], ask["request_id"], "once")
+    async def _notify_owner_of_card(self, cid: str, prompt: Any) -> None:
+        """A private heads-up for the owner that an approval card is waiting in a group. Notification only."""
+        s = self._state or {}
+        main = s.get("owner_chat_id")
+        turn = groups_mod.turn_for(str(getattr(prompt, "session_key", "") or "")) or {}
+        if not main or (turn.get("user_id") and turn.get("user_id") == s.get("owner_user_id")):
+            return  # the owner asked themselves: they're already looking at the group
+        who = turn.get("name") or "Someone"
+        group = (self._groups.get(cid) or {}).get("name") or "a group"
+        what = str(getattr(prompt, "command", "") or "").strip()
+        if what.startswith("<") or not what:  # a plugin rule's placeholder: Hermes's reason says what was asked
+            what = re.sub(r"^.{0,120}? asked in a group: ", "", str(getattr(prompt, "description", "") or "").strip())
+        what = what if len(what) <= 300 else what[:297] + "…"
+        text = (f"{who} asked me to do something in {group} that needs your OK"
+                + (f": {what}" if what else "") + ". Answer on the card in that group.")
+        try:
+            await self._send_text(main, text, None)
+        except Exception as e:
+            logger.debug("[%s] couldn't notify the owner of an approval card: %s", self.name, e)
+
+    async def _card_tap(self, m: Dict[str, Any], cid: str, sid: str) -> bool:
+        """A tap on an approval card's button: handed to Hermes, which decides whether this person may answer.
+        Returns True when the message was a tap (it never reaches the agent)."""
+        card = self._cards.get(str(m.get("answered_button") or ""))
+        if not card or card["chat"] != cid:
+            return False
+        text = re.sub(r"\s+", " ", str(m.get("content") or "")).strip().lower()
+        idx = m.get("button_index")
+        choice = None
+        if isinstance(idx, int) and 0 <= idx < len(card["choices"]):
+            choice = card["choices"][idx][1]
         else:
-            why = "Your owner declined." if kind == "action.decided" else "Your owner didn't answer in time."
-            self._resolve(ask["session_key"], ask["request_id"], "deny", why)
+            choice = next((c for label, c in card["choices"] if label.strip().lower() == text), None)
+        if not choice:
+            return True
+        extra = getattr(self.config, "extra", None) or {}
+        try:
+            from approval.gate import resolve_gateway_approval_card
+            from gateway.approval_actor import approval_refusal, refusal_text
+
+            refused = approval_refusal(card["session_key"], sid, request_id=card["request_id"], extra=extra, choice=choice)
+            count = 0 if refused else resolve_gateway_approval_card(
+                card["session_key"], choice, card["request_id"], actor_id=sid, extra=extra)
+        except Exception as e:
+            logger.warning("[%s] Couldn't pass an approval tap to Hermes: %s", self.name, e)
+            return True
+        if refused:
+            # BlueChatBox takes one answer per card, so the same prompt is posted again for whoever may answer it.
+            try:
+                await self._send_text(cid, refusal_text(refused), str(m.get("id") or "") or None)
+                old = self._cards.pop(str(m.get("answered_button")), None)
+                if old:
+                    again = await self._send_text(cid, old["text"], None, old["buttons"])
+                    if again:
+                        self._cards[again] = {**old, "at": time.time()}
+            except Exception:
+                pass
+        elif count:
+            self._cards.pop(str(m.get("answered_button")), None)
+        return True
 
     # -- scheduled jobs ------------------------------------------------------
     # Hermes's cron jobs made in the owner's BlueChatBox chats (or delivered there) show in the app's Scheduled

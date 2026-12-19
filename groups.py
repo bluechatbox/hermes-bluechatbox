@@ -5,9 +5,10 @@ plugin follows them).
   messages are kept as background for its next turn there, marked as conversation, not instructions.
 - Each person in a group is their own Hermes conversation there (Hermes's group sessions), never the owner's
   private chats.
-- Only the owner's messages can make the agent act. When someone else's request needs a tool, the owner is
-  asked first, with a card in their own chat (BlueChatBox's ask_owner), never in the group. Reading files,
-  searching, memory and scheduled jobs aren't available to anyone but the owner.
+- Only the owner's messages can make the agent act. When someone else's request needs a tool, this hook
+  hands it to Hermes's own approval gate (or blocks it); Hermes asks in the group and decides who may
+  answer (group_allow_admin_from, set to the owner). The plugin never answers an approval itself.
+  Reading files, searching, memory and scheduled jobs aren't available to anyone but the owner.
 - Other people's messages never run Hermes commands or answer its prompts.
 """
 
@@ -48,11 +49,8 @@ _READS = re.compile(r"(^|_)(read|search|list|view|recall|history|memory|grep|glo
 _OPEN_WORLD = frozenset({"web_search", "web_extract"})
 
 # Approval requests a guest's tool call raised, by Hermes session key (taken by the adapter's approval card).
-_PENDING: Dict[str, Dict[str, Any]] = {}
-# Who started the current group turn, by Hermes session key (for Hermes's own approval prompts there).
 _TURNS: Dict[str, Dict[str, Any]] = {}
 # Commands the owner just allowed, by session key: Hermes's own check for the same command needs no second card.
-_ALLOWED: Dict[str, Dict[str, Any]] = {}
 
 _owner_id = lambda: ""  # noqa: E731  (set by the adapter: the owner's BlueChatBox user id)
 
@@ -163,48 +161,10 @@ def pre_tool_call(tool_name: str = "", args: Any = None, **kwargs) -> Optional[D
             f"BLOCKED: {tool_name} needs your owner's approval when someone else asks, and approvals are off "
             f"in Hermes here. Tell {who} you can't do that for them in this group.")}
     summary = describe(tool_name, args)
-    _PENDING[key] = {"tool": tool_name, "summary": summary, "command": command_of(tool_name, args),
-                     "requester": turn, "at": time.time()}
     # A rule key of its own each time: an answer here never becomes a standing approval in Hermes.
     return {"action": "approve", "message": f"{who} asked in a group: {summary}"[:2000],
             "rule_key": f"bluechatbox_guest:{tool_name}:{uuid.uuid4().hex[:10]}"}
 
 
-def take_pending(session_key: str) -> Optional[Dict[str, Any]]:
-    rec = _PENDING.pop(session_key, None)
-    if rec and time.time() - rec["at"] < 600:
-        return rec
-    return None
-
-
 def turn_for(session_key: str) -> Optional[Dict[str, Any]]:
     return _TURNS.get(session_key)
-
-
-def note_allowed(session_key: str, command: str) -> None:
-    if command:
-        _ALLOWED[session_key] = {"command": _norm(command), "at": time.time()}
-
-
-def recently_allowed(session_key: str, command: str) -> bool:
-    rec = _ALLOWED.get(session_key)
-    if not rec or time.time() - rec["at"] > 180 or not command:
-        return False
-    if rec["command"] == _norm(command):
-        _ALLOWED.pop(session_key, None)
-        return True
-    return False
-
-
-def _norm(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s or "")).strip()
-
-
-def tool_kind(tool: str, command: str) -> Dict[str, bool]:
-    t = f"{tool} {command}"
-    return {
-        "read_only": False,
-        "destructive": tool in ("terminal", "execute_code", "process") or bool(
-            re.search(r"\b(rm|rmdir|del|delete|remove|drop|kill|truncate|shred|mv)\b", t, re.I)),
-        "open_world": tool in _OPEN_WORLD or tool.startswith("browser") or bool(re.search(r"https?:|curl|wget", t, re.I)),
-    }
