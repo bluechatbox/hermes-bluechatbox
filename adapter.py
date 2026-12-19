@@ -1593,9 +1593,13 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     # Approvals in groups. Hermes decides every approval: the plugin only shows Hermes's own prompt as a card
     # with buttons in the group where the request was made, and passes each tap to Hermes
     # (approval.gate.resolve_gateway_approval_card, with the tapper's id), which checks who may answer
-    # (in a group, the owner: see _group_admins) and settles it. The owner also gets a short private notice
-    # that a card is waiting; that notice can't answer anything. In the owner's own chats Hermes's usual
-    # typed prompt is unchanged.
+    # (in a group, the owner: see _group) and settles it. When Hermes settles the request, by any path, the
+    # card is taken down (approval.gate.observe_gateway_settle) and one line says how it ended. The owner
+    # also gets a short private notice that a card is waiting; that notice can't answer anything. In the
+    # owner's own chats Hermes's usual typed prompt is unchanged.
+    _CHOICE_DONE = {"once": "✅ {who} allowed it once", "session": "✅ {who} allowed it for this conversation",
+                    "always": "✅ {who} always allowed it", "deny": "❌ {who} declined it"}
+
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
@@ -1622,16 +1626,62 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=str(e)[:200])
         if not mid:
             return SendResult(success=False, error="The card wasn't sent")
+        request_id = getattr(prompt, "request_id", None)
         self._cards[mid] = {
-            "chat": cid, "session_key": prompt.session_key, "request_id": getattr(prompt, "request_id", None),
+            "chat": cid, "session_key": prompt.session_key, "request_id": request_id,
             "choices": [(str(label)[:40], choice) for label, choice, _style in actions][:6], "at": time.time(),
-            "text": str(prompt.text), "buttons": buttons,
+            "text": str(prompt.text), "buttons": buttons, "what": self._card_what(prompt),
         }
         if len(self._cards) > 200:
             for k in sorted(self._cards, key=lambda k: self._cards[k]["at"])[:100]:
                 self._cards.pop(k, None)
+        self._watch_card(prompt.session_key, request_id)
         await self._notify_owner_of_card(cid, prompt)
         return SendResult(success=True, message_id=mid)
+
+    @staticmethod
+    def _card_what(prompt: Any) -> str:
+        what = str(getattr(prompt, "command", "") or "").strip()
+        if what.startswith("<") or not what:  # a plugin rule's placeholder: Hermes's reason says what was asked
+            what = re.sub(r"^.{0,120}? asked in a group: ", "", str(getattr(prompt, "description", "") or "").strip())
+        return what if len(what) <= 300 else what[:297] + "…"
+
+    def _watch_card(self, session_key: str, request_id: Optional[str]) -> None:
+        """Take the card down when Hermes settles its request (answered, timed out or withdrawn)."""
+        if not request_id:
+            return
+        try:
+            from approval.gate import observe_gateway_settle
+        except Exception:
+            return
+        loop = asyncio.get_running_loop()
+
+        def settled(reason: Any = "resolved") -> None:
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._retire_card(request_id, str(reason or ""))))
+
+        try:
+            observe_gateway_settle(session_key, request_id, settled)
+        except Exception as e:
+            logger.debug("[%s] couldn't watch an approval: %s", self.name, e)
+
+    async def _retire_card(self, request_id: str, reason: str) -> None:
+        mid = next((k for k, c in self._cards.items() if c.get("request_id") == request_id), None)
+        card = self._cards.pop(mid, None) if mid else None
+        if not card:
+            return
+        await self.delete_message(card["chat"], mid)
+        answer = card.get("answer")
+        what = f": {card['what']}" if card.get("what") else ""
+        if answer:
+            line = self._CHOICE_DONE.get(answer[0], "✅ {who} answered it").format(who=answer[1]) + what
+        elif reason == "timeout":
+            line = f"⌛ No answer in time, so it wasn't run{what}"
+        else:
+            return  # withdrawn (the turn ended or was stopped): nothing more to say
+        try:
+            await self._send_text(card["chat"], line[:600], None)
+        except Exception:
+            pass
 
     async def _notify_owner_of_card(self, cid: str, prompt: Any) -> None:
         """A private heads-up for the owner that an approval card is waiting in a group. Notification only."""
@@ -1642,10 +1692,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             return  # the owner asked themselves: they're already looking at the group
         who = turn.get("name") or "Someone"
         group = (self._groups.get(cid) or {}).get("name") or "a group"
-        what = str(getattr(prompt, "command", "") or "").strip()
-        if what.startswith("<") or not what:  # a plugin rule's placeholder: Hermes's reason says what was asked
-            what = re.sub(r"^.{0,120}? asked in a group: ", "", str(getattr(prompt, "description", "") or "").strip())
-        what = what if len(what) <= 300 else what[:297] + "…"
+        what = self._card_what(prompt)
         text = (f"{who} asked me to do something in {group} that needs your OK"
                 + (f": {what}" if what else "") + ". Answer on the card in that group.")
         try:
@@ -1656,12 +1703,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
     async def _card_tap(self, m: Dict[str, Any], cid: str, sid: str) -> bool:
         """A tap on an approval card's button: handed to Hermes, which decides whether this person may answer.
         Returns True when the message was a tap (it never reaches the agent)."""
-        card = self._cards.get(str(m.get("answered_button") or ""))
+        tapped = str(m.get("answered_button") or "")
+        card = self._cards.get(tapped)
         if not card or card["chat"] != cid:
             return False
         text = re.sub(r"\s+", " ", str(m.get("content") or "")).strip().lower()
         idx = m.get("button_index")
-        choice = None
         if isinstance(idx, int) and 0 <= idx < len(card["choices"]):
             choice = card["choices"][idx][1]
         else:
@@ -1674,24 +1721,30 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             from gateway.approval_actor import approval_refusal, refusal_text
 
             refused = approval_refusal(card["session_key"], sid, request_id=card["request_id"], extra=extra, choice=choice)
-            count = 0 if refused else resolve_gateway_approval_card(
-                card["session_key"], choice, card["request_id"], actor_id=sid, extra=extra)
+            count = 0
+            if not refused:
+                card["answer"] = (choice, str((m.get("sender") or {}).get("name") or "Your owner"))
+                count = resolve_gateway_approval_card(card["session_key"], choice, card["request_id"], actor_id=sid, extra=extra)
+                if not count:
+                    card.pop("answer", None)
         except Exception as e:
             logger.warning("[%s] Couldn't pass an approval tap to Hermes: %s", self.name, e)
             return True
         if refused:
-            # BlueChatBox takes one answer per card, so the same prompt is posted again for whoever may answer it.
+            # BlueChatBox takes one answer per card, and the used card would show that answer as chosen: take it
+            # down and post the same prompt again for whoever may answer it.
             try:
+                self._cards.pop(tapped, None)
+                await self.delete_message(cid, tapped)
                 await self._send_text(cid, refusal_text(refused), str(m.get("id") or "") or None)
-                old = self._cards.pop(str(m.get("answered_button")), None)
-                if old:
-                    again = await self._send_text(cid, old["text"], None, old["buttons"])
-                    if again:
-                        self._cards[again] = {**old, "at": time.time()}
+                again = await self._send_text(cid, card["text"], None, card["buttons"])
+                if again:
+                    self._cards[again] = {**card, "at": time.time()}
             except Exception:
                 pass
-        elif count:
-            self._cards.pop(str(m.get("answered_button")), None)
+        elif not count:  # already settled (timed out, or answered another way): the card is stale
+            self._cards.pop(tapped, None)
+            await self.delete_message(cid, tapped)
         return True
 
     # -- scheduled jobs ------------------------------------------------------

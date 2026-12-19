@@ -159,12 +159,23 @@ async def main():
                               {"user_id": GUEST, "name": "Bob"})
     ok(not taps and not a.events, "a guest's tap is refused by Hermes's check and never reaches the agent")
     again = a._client.named("send_message")[-1]
+    ok(a._client.named("delete_message")[-1]["message_id"] == mid, "the used card is taken down (it would show the guest's choice)")
     ok(again["chat_id"] == GROUP and again.get("buttons") and mid not in a._cards and len(a._cards) == 1,
        "after a refused tap the same card is posted again (a card takes one answer)")
     mid = next(iter(a._cards))
     await a._on_group_message(msg("Allow once", sender=OWNER, name="Ann", answered_button=mid, button_index=0), GROUP, "t2", OWNER,
                               {"user_id": OWNER, "name": "Ann"})
     ok(taps == [("sk-1", "once", "h1", OWNER)] and not a.events, "the owner's tap goes to Hermes (resolve_gateway_approval_card, with who tapped)")
+    deleted = len(a._client.named("delete_message"))
+    await a._retire_card("h1", "resolved")
+    ok(len(a._client.named("delete_message")) == deleted + 1 and not a._cards, "once Hermes settles it, the card is taken down")
+    ok(a._client.named("send_message")[-1]["content"] == "✅ Ann allowed it once: echo hi", "and one line says who answered and how")
+    await a._send_exec_approval_prompt(ExecApprovalPrompt(
+        chat_id=GROUP, session_key="sk-1", text="Approve?", command="rm x", description="",
+        smart_denied=False, request_id="h9", actions=[("Allow once", "once", "primary"), ("Deny", "deny", "danger")]))
+    await a._retire_card("h9", "timeout")
+    ok(not a._cards and a._client.named("send_message")[-1]["content"].startswith("⌛ No answer in time") ,
+       "no answer in time: the card is taken down and the group is told it wasn't run")
     r = await a.send_exec_approval(MAIN, "ls", "sk-main", request_id="h7")
     ok(not r.success, "the owner's own chats keep Hermes's usual approval prompt")
     actor.approval_refusal = real_refusal

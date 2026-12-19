@@ -76,7 +76,10 @@ Add your agent to a BlueChatBox group and it joins the conversation there.
   with its usual approval card, posted in the group, and only you can answer it: the plugin sets
   Hermes's `group_allow_admin_from` to your BlueChatBox user id unless you've set it yourself. You also
   get a short private message saying a card is waiting; it's only a notice, and answers happen on the
-  card. Hermes decides every approval; the plugin never answers one. Reading your files, searching,
+  card. Once Hermes settles it, the card is taken down and one line says how it ended (for example
+  "✅ Ann allowed it once", "❌ Ann declined it", or no answer in time). If someone else taps the card,
+  Hermes refuses and the card is posted again for you. Hermes decides every approval; the plugin never
+  answers one. Reading your files, searching,
   your agent's memory, your other chats and scheduled jobs are for you only, even if you'd allow them.
   If Hermes's approvals are off (YOLO mode or `approvals.mode: off`), other people's requests that need
   a tool aren't run.
