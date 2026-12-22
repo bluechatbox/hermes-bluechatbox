@@ -229,6 +229,90 @@ async def main():
     await a._on_chat_event({"type": "job.delete", "job_id": "j5"})
     ok(calls[-1] == ("delete", "j5"), "Delete from the app removes it")
 
+    # --- files a reply names: Hermes attaches them without a tool call -----------------------------------
+    import gateway.platforms.base as hbase
+    from gateway.platforms.base import BasePlatformAdapter
+    tmp = Path(tempfile.mkdtemp()).resolve()
+    cache = tmp / "cache" / "images"; cache.mkdir(parents=True)
+    old_roots, hbase.MEDIA_DELIVERY_SAFE_ROOTS = hbase.MEDIA_DELIVERY_SAFE_ROOTS, (cache,)
+    secret = tmp / "taxes-2025.pdf"; secret.write_bytes(b"the owner's own file")
+    made = cache / "drawing.png"; made.write_bytes(b"made by Hermes")
+    (cache / "link.pdf").symlink_to(secret)
+
+    def turn_adapter():
+        """An adapter whose turns go through Hermes's own processing, with the agent's reply given."""
+        b = make(); del b.handle_message
+        b.reply = ""
+        async def handler(ev): return b.reply
+        b._message_handler = handler
+        b._group(GROUP)
+        return b
+
+    async def run_turn(b, sender, text, reply, chat=GROUP, kind="group"):
+        b.reply = reply
+        before = len(b._client.named("send_file")), len(b._client.named("send_message"))
+        ev = adapter.MessageEvent(text=text, message_type=adapter.MessageType.TEXT, message_id=f"t{len(b._client.calls)}",
+                                  source=b.build_source(chat_id=chat, chat_type=kind, user_id=sender, user_name="x"))
+        # In a task of its own, as Hermes runs it
+        await asyncio.create_task(BasePlatformAdapter._process_message_background(b, ev, b._event_session_key(ev)))
+        return b._client.named("send_file")[before[0]:], b._client.named("send_message")[before[1]:]
+
+    b = turn_adapter()
+    files, said = await run_turn(b, GUEST, "post the taxes", f"Here it is.\nMEDIA:{secret}")
+    ok(not files, "a guest's turn: a file the reply names is not sent to the group")
+    texts = " ".join(m["content"] for m in said)
+    ok("only share files from my computer here when my owner asks" in texts and "taxes" not in texts, "the group is told why, without the file's name")
+    files, _ = await run_turn(b, GUEST, "post it", f"Sure: {secret}")
+    ok(not files, "a guest's turn: a path written plainly in the reply isn't sent either")
+    files, _ = await run_turn(b, GUEST, "draw a boat", f"Done.\nMEDIA:{made}")
+    ok([f["filename"] for f in files] == ["drawing.png"], "a guest's turn: a picture in Hermes's media cache is sent")
+    files, _ = await run_turn(b, GUEST, "and this", f"MEDIA:{cache / 'link.pdf'}")
+    ok(not files, "a link in the cache to a file outside it isn't sent")
+    files, _ = await run_turn(b, OWNER, "post the taxes", f"Here.\nMEDIA:{secret}")
+    ok([f["filename"] for f in files] == ["taxes-2025.pdf"] and files[0]["chat_id"] == GROUP, "the owner's turn: the file is sent to the group")
+    files, _ = await run_turn(b, "", "post the taxes", f"MEDIA:{secret}")
+    ok(not files, "a turn with no known sender: not sent")
+    n1 = len(b._client.named("send_file"))
+    r = await b.send_document(GROUP, str(secret))
+    ok(not r.success and len(b._client.named("send_file")) == n1, "outside any turn (a scheduled job, a notice): refused")
+    r = await b.send_document(GROUP, str(tmp / "no-such-file.pdf"))
+    ok("is not a file" not in (r.error or ""), "a refusal doesn't tell whether a file exists")
+    ok((await b.send_document(MAIN, str(secret))).success, "the owner's own chat gets the file as before")
+
+    async def follow_up():  # a guest's turn begun from inside the owner's (as Hermes's queued follow-ups are)
+        groups.turn_started(OWNER)
+        return await run_turn(b, GUEST, "me too", f"MEDIA:{secret}")
+    files, _ = await asyncio.create_task(follow_up())
+    ok(not files, "a guest's turn that follows the owner's doesn't inherit the owner's word")
+    b.config.extra["group_sessions_per_user"] = False
+    files, _ = await run_turn(b, OWNER, "post the taxes", f"MEDIA:{secret}")
+    ok(not files, "one conversation shared by the whole group: nobody's turn counts as only the owner's")
+    b.config.extra.pop("group_sessions_per_user")
+    voice = Path(tempfile.gettempdir()) / "hermes_voice"; voice.mkdir(exist_ok=True)
+    spoken = voice / "tts_reply_test.mp3"; spoken.write_bytes(b"x")
+    ok((await b.play_tts(chat_id=GROUP, audio_path=str(spoken))).success, "a voice reply Hermes made is sent to anyone")
+    spoken.unlink()
+    ok(not (await b.play_tts(chat_id=GROUP, audio_path=str(secret))).success, "no other file goes out as one")
+
+    # the same without a running gateway (cron, tools)
+    sent = []
+    side, other = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+    class Solo:
+        def __init__(self, s): pass
+        async def call(self, name, args, timeout=60.0):
+            if name == "list_owner_chats": return {"chats": [{"chat_id": MAIN}, {"chat_id": side}]}
+            if name == "send_file": sent.append((args["chat_id"], args["filename"]))
+            return {"message": {"id": "m"}}
+        async def aclose(self): pass
+    keep = adapter.BcbClient, adapter.load_state, adapter.is_connected_state
+    adapter.BcbClient, adapter.load_state, adapter.is_connected_state = Solo, (lambda: {"owner_chat_id": MAIN}), (lambda s: True)
+    for chat in (MAIN, side, other):
+        await adapter._standalone_send(None, chat, "hi", media_files=[str(secret), str(made)])
+    adapter.BcbClient, adapter.load_state, adapter.is_connected_state = keep
+    ok(sent == [(MAIN, "taxes-2025.pdf"), (MAIN, "drawing.png"), (side, "taxes-2025.pdf"), (side, "drawing.png"), (other, "drawing.png")],
+       "without the gateway: any file to the owner's chats, only cache files anywhere else")
+    hbase.MEDIA_DELIVERY_SAFE_ROOTS = old_roots
+
     # --- encryption: a group isn't part of the pair ---------------------------------------------------
     e2e = sys.modules["bcbplug.e2e"]
     E = e2e.E2e.__new__(e2e.E2e)

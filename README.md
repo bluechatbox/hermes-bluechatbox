@@ -83,6 +83,9 @@ Add your agent to a BlueChatBox group and it joins the conversation there.
   your agent's memory, your other chats and scheduled jobs are for you only, even if you'd allow them.
   If Hermes's approvals are off (YOLO mode or `approvals.mode: off`), other people's requests that need
   a tool aren't run.
+- Files from your computer go to a group only when you're the one who asked. In a reply to anyone else (or
+  when it isn't known who asked, such as a scheduled job), your agent can attach only files from Hermes's
+  media cache folders: pictures, audio, video, documents and screenshots Hermes made or received.
 - Hermes's own approval questions in a group (for your requests too) appear in the group as the same card.
 - Other people can't run Hermes commands there or answer its prompts. They can clear their own
   conversation with it (`/discard` after a restart cut a turn short, or `/reset`).
@@ -131,7 +134,7 @@ When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Cha
 - **Not hidden from the server:** who talks to whom and when, and how big messages and files are.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what Hermes sends to its model.
 - Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), from the [`bluechatbox-mls`](https://pypi.org/project/bluechatbox-mls/) package, which Hermes installs with the plugin. It's built and published by the open-source [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls) repository, and each file has a signed build attestation (`gh attestation verify <wheel> --repo bluechatbox/bluechatbox-mls`). It has builds for macOS (Apple silicon and Intel) and Linux (x86_64 and ARM). On other computers the plugin works as before, without encryption.
-- The plugin keeps its encryption keys in `~/.hermes/plugin-data/bluechatbox/e2e/` (readable only by you). Delete that folder and the agent becomes a new device; your app adds it back the next time you open the chat (older messages stay unreadable to it).
+- The plugin keeps its encryption keys in `~/.hermes/plugin-data/bluechatbox/e2e/` (readable only by you). The same folder keeps up to 5,000 recent decrypted messages as plain text (`plain.json`), because an encrypted message can be decrypted only once and your agent may need to read it again. Deleting that folder removes those copies too, and the agent becomes a new device; your app adds it back the next time you open the chat (older messages stay unreadable to it).
 - The gateway handles encryption. Cron jobs that send to an encrypted chat go through the gateway, so keep it running.
 
 ## Privacy and security

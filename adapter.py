@@ -20,6 +20,7 @@ import logging
 import mimetypes
 import os
 import re
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -275,6 +276,11 @@ def _transient(e: Exception) -> bool:
 
 def strip_media_lines(text: str) -> str:
     return _MEDIA_LINE.sub("", text or "").rstrip()
+
+
+class NotForGroupError(BcbError):
+    def __init__(self) -> None:
+        super().__init__("I can only share files from my computer here when my owner asks for them.")
 
 
 class BlueChatBoxAdapter(BasePlatformAdapter):
@@ -1873,6 +1879,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         """A turn began. If it is still running after a short while, it gets a task card."""
+        src = getattr(event, "source", None)
+        groups_mod.turn_started(getattr(src, "user_id", None), self._own_conversations(src))
         try:
             await super().on_processing_start(event)
         except Exception:
@@ -1891,6 +1899,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         track["runner"] = asyncio.create_task(self._run_card(track))
 
     async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
+        groups_mod.turn_ended()  # the reply and its files are out; a follow-up turn says for itself whose it is
         try:
             await super().on_processing_complete(event, outcome)
         except Exception:
@@ -2205,8 +2214,19 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
     # Files ---------------------------------------------------------------
 
-    def _read_local(self, path: str) -> Tuple[str, str, Optional[str]]:
+    def _own_conversations(self, source: Any) -> bool:
+        """Whether this turn's conversation is one person's (Hermes's default), not shared by a whole group."""
+        if getattr(source, "shared_session", False):
+            return False
+        extra = getattr(self.config, "extra", None)
+        runner = getattr(getattr(self, "gateway_runner", None), "config", None)
+        return bool((extra if isinstance(extra, dict) else {}).get("group_sessions_per_user", True)) and bool(
+            getattr(runner, "group_sessions_per_user", True))
+
+    def _read_local(self, path: str, cache_only: bool = False) -> Tuple[str, str, Optional[str]]:
         real = Path(path.removeprefix("file://")).resolve()
+        if cache_only and not groups_mod.in_media_cache(real):  # before anything that tells whether it exists
+            raise NotForGroupError()
         own = state_dir().resolve()
         if real == own or own in real.parents:
             raise BcbError("That file can't be sent.")
@@ -2219,8 +2239,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         return base64.b64encode(real.read_bytes()).decode(), real.name, mime
 
     async def _send_file(
-        self, chat_id: str, src: str, caption: Optional[str] = None, file_name: Optional[str] = None
+        self, chat_id: str, src: str, caption: Optional[str] = None, file_name: Optional[str] = None,
+        spoken: bool = False,
     ) -> SendResult:
+        """Outside the owner's own chats (in groups), a file from this computer goes out only in a turn the
+        owner started. In anyone else's turn, or when it isn't known whose it is, only files in Hermes's media
+        cache folders do. ``spoken``: a voice reply Hermes itself just made (see send_voice)."""
         if not self._client:
             return SendResult(success=False, error="BlueChatBox is not connected")
         chat_id = self._target(chat_id)
@@ -2234,7 +2258,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             if re.match(r"^https?://", src, re.I):
                 args["url"] = src
             else:
-                data, name, mime = self._read_local(src)
+                cache_only = not self._is_owner_chat(chat_id) and not groups_mod.turn_from_owner() and not spoken
+                data, name, mime = self._read_local(src, cache_only)
                 args.update(data_base64=data, filename=file_name or name)
                 if mime:
                     args["mime_type"] = mime
@@ -2246,12 +2271,14 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=_message_id(r))
         except Exception as e:
             logger.warning("[%s] file send failed: %s", self.name, e)
-            note = f"I couldn't send {file_name or os.path.basename(src)}: {str(e)[:150]}"
+            refused = isinstance(e, NotForGroupError)
+            note = str(e) if refused else f"I couldn't send {file_name or os.path.basename(src)}: {str(e)[:150]}"
             try:
                 await self._send_text(chat_id, f"{long_caption or caption}\n\n{note}" if (long_caption or caption) else note)
             except Exception:
                 pass
-            return SendResult(success=False, error=str(e))
+            # A refusal never names the file: Hermes's own failure notice, which would, isn't needed after ours.
+            return SendResult(success=False, error=str(e), raw_response={"failure_notice_sent": True} if refused else None)
 
     async def send_image(self, chat_id, image_url, caption=None, reply_to=None, metadata=None) -> SendResult:
         return await self._send_file(chat_id, image_url, caption)
@@ -2265,7 +2292,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         return await self._send_file(chat_id, file_path, caption, file_name)
 
     async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, metadata=None, **kwargs) -> SendResult:
-        return await self._send_file(chat_id, audio_path, caption)
+        # The spoken version of a reply, which Hermes writes to its temporary hermes_voice folder, isn't one of
+        # the owner's files: it goes to whoever was answered.
+        real = Path(str(audio_path)).resolve()
+        spoken = real.parent == (Path(tempfile.gettempdir()) / "hermes_voice").resolve() and real.name.startswith("tts_reply_")
+        return await self._send_file(chat_id, audio_path, caption, spoken=spoken)
 
     async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **kwargs) -> SendResult:
         return await self._send_file(chat_id, video_path, caption)
@@ -2315,8 +2346,16 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id=Non
                     raise
                 target = s["owner_chat_id"]  # that chat is gone: the main chat instead
                 last = await client.call("send_message", {"chat_id": target, "content": part})
+        cache_only = False
+        if media_files and target != s["owner_chat_id"]:
+            # Only the owner's own chats get any file; nobody's turn is known here.
+            r = await client.call("list_owner_chats", {})
+            cache_only = target not in {str((c or {}).get("chat_id")) for c in (r or {}).get("chats") or []}
         for path in media_files or []:
             p = Path(str(path)).resolve()
+            if cache_only and not groups_mod.in_media_cache(p):
+                logger.warning("BlueChatBox: a file wasn't sent, because the chat isn't one of the owner's own")
+                continue
             if state_dir().resolve() in p.parents or not p.is_file() or p.stat().st_size > MAX_OUT_BYTES:
                 continue
             last = await client.call(
