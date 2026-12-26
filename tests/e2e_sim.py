@@ -98,6 +98,9 @@ class FakeClient:
             m["e2e"] = args.get("e2e"); m["content"] = "🔒 Encrypted message" if args.get("e2e") else args.get("content"); return {"edited": True}
         if name == "read_messages": return {"messages": [dict(m) for m in s.messages if m["chat_id"] == args["chat_id"]]}
         if name == "wait_for_messages": return {"messages": [dict(m) for m in s.messages if m["seq"] > int(args.get("after") or 0)]}
+        if name == "report_commands":
+            if s.group["on"] and (args["commands"] or not args.get("e2e")): raise Exception("This chat is end-to-end encrypted, so the command list goes inside e2e.")
+            s.commands = args; return {"ok": True}
         if name == "set_chat_title":
             if s.group["on"] and not args.get("title_e2e"): raise Exception("its title must be too")
             s.titles[args["chat_id"]] = args.get("title_e2e") or args.get("title"); return {"chat_id": args["chat_id"]}
@@ -492,6 +495,10 @@ async def main():
     ok(srv.messages[-1]["e2e"] and owner.read(srv.messages[-1])["text"] == "reply after the restart", "...and its reply goes out encrypted")
     r = await c.call("list_owner_chats", {})
     ok(r["chats"][0]["title"] == "" and e3.kept_title(SIDE) == "Japan trip, day 2", "the old title can't be opened in the new group, but is still kept here")
+    many = [{"name": f"skill_{i}", "description": "x" * 120, "takes_text": True, "group": "skill"} for i in range(150)]
+    await c.call("report_commands", {"commands": many})
+    got = owner.read({"e2e": srv.commands["e2e"], "chat_id": MAIN}) if not srv.commands["commands"] else {}
+    ok(got.get("field") == "commands" and got.get("commands") == many, "the command list goes out encrypted, as one object")
     e3.release()
     print(f"\nAll {ok_count} checks passed.")
 

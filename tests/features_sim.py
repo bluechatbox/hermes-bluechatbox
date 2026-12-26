@@ -229,6 +229,46 @@ async def main():
     await a._on_chat_event({"type": "job.delete", "job_id": "j5"})
     ok(calls[-1] == ("delete", "j5"), "Delete from the app removes it")
 
+    # --- the list behind "/" ----------------------------------------------------------------------------
+    b = make()
+    b._command_list = lambda: [{"name": "new", "description": "", "takes_text": False, "group": "command"}]
+    b._commands.features({"features": {}})
+    await b._report_commands()
+    ok(not b._client.calls, "BlueChatBox doesn't take command lists yet: nothing is sent, not even a question")
+    b._commands.features({"features": {"command_list": True}}); b._commands._wait_until = 0
+    await b._report_commands(); await b._report_commands()
+    ok(len(b._client.named("report_commands")) == 1, "it does: the list goes out once")
+    b._commands.dirty = True; await b._report_commands()
+    ok(len(b._client.named("report_commands")) == 2, "...and again after encryption is switched")
+    b = make(); lst = b._command_list(); names = [c["name"] for c in lst]
+    ok(names[:5] == ["new", "status", "model", "stop", "compress"] and not {"approve", "deny", "start", "sethome"} & set(names),
+       "Hermes's commands: everyday ones first, none that cards do")
+    ok(len(set(names)) == len(names) <= 150 and all(len(c["name"]) <= 32 and len(c["description"]) <= 120 for c in lst), "all within the limits")
+    commands = sys.modules["bcbplug.commands"]
+    lst = commands.arrange([("zeta", "Z", True, "skill"), ("help", "H", False, "command"), ("/new", "N", False, "command"), ("alpha", "A\n  b", True, "skill"),
+                            ("NEW", "twice", False, "command"), ("bad name", "", False, "command")], ["new"], set())
+    ok([c["name"] for c in lst] == ["new", "help", "alpha", "zeta"] and lst[2]["description"] == "A b", "commands, then skills by name; none twice, no bad names")
+
+    # --- spoken replies ----------------------------------------------------------------------------------
+    import shutil, subprocess, base64 as b64
+    if shutil.which("ffmpeg"):
+        d = Path(tempfile.gettempdir()) / "hermes_voice"; d.mkdir(exist_ok=True)
+        speech, song = d / "tts_reply_test.mp3", Path(tempfile.mkdtemp()) / "song.mp3"
+        for f in (speech, song):
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=12", str(f)], check=True)
+        await b.send_voice(MAIN, str(speech)); s = b._client.named("send_file")[-1]
+        ok(s["filename"] == "Voice note 0:12.m4a" and s["mime_type"] == "audio/mp4" and b64.b64decode(s["data_base64"])[4:8] == b"ftyp", "a spoken reply is a voice note with its length")
+        await b.send_voice(MAIN, str(song)); s = b._client.named("send_file")[-1]
+        ok(s["filename"] == "song.mp3", "a song stays the file it is")
+        await b.send_voice(MAIN, str(song), is_voice=True)
+        ok(b._client.named("send_file")[-1]["filename"] == "Voice note 0:12.m4a", "...unless the agent marks it as voice")
+        b._group(GROUP); await b.send_voice(GROUP, str(speech))
+        ok(b._client.named("send_file")[-1]["chat_id"] == GROUP and b._client.named("send_file")[-1]["filename"].startswith("Voice note"), "in a group too")
+        which = shutil.which; shutil.which = lambda *x, **k: None
+        await b.send_voice(MAIN, str(speech)); shutil.which = which
+        ok(b._client.named("send_file")[-1]["filename"] == "tts_reply_test.mp3", "without ffmpeg it goes out as an audio file")
+        speech.unlink()
+
     # --- files a reply names: Hermes attaches them without a tool call -----------------------------------
     import gateway.platforms.base as hbase
     from gateway.platforms.base import BasePlatformAdapter

@@ -46,7 +46,7 @@ FILE_LINK = "https://bluechatbox.com/e2e-file/"
 
 
 # Tools that send something to a chat: refused before encryption is ready if the chat is encrypted.
-_SENDS = {"send_message", "send_file", "edit_message", "new_chat", "set_chat_title", "create_poll", "report_scheduled_jobs"}
+_SENDS = {"send_message", "send_file", "edit_message", "new_chat", "set_chat_title", "create_poll", "report_scheduled_jobs", "report_commands"}
 
 ACCEPT_OFF = "accept-off"  # marker file written by `hermes bluechatbox encryption accept-off`
 HELD = (
@@ -1112,6 +1112,11 @@ class E2e:
             jobs.append(rest)
         return await self.c.call_raw("report_scheduled_jobs", {**args, "jobs": jobs}, timeout=timeout)
 
+    async def _commands_encrypted(self, args: Dict[str, Any], timeout: float) -> Any:
+        """The whole command list as one encrypted object: names of skills can say something about a person."""
+        e = await self._enc_title({"field": "commands", "commands": args.get("commands") or []})
+        return await self.c.call_raw("report_commands", {"commands": [], "e2e": e}, timeout=timeout)
+
     async def _edit_encrypted(self, chat_id: str, args: Dict[str, Any], timeout: float) -> Any:
         body: Dict[str, Any] = {"text": str(args.get("content") or "")}
         if args.get("task"):
@@ -1464,6 +1469,8 @@ class E2e:
             return await self._titled(tool, args, lambda: self._new_chat_encrypted(args, timeout), timeout)
         if tool == "report_scheduled_jobs":
             return await self._titled(tool, args, lambda: self._jobs_encrypted(args, timeout), timeout)
+        if tool == "report_commands":
+            return await self._titled(tool, args, lambda: self._commands_encrypted(args, timeout), timeout)
         if tool == "set_chat_title" and args.get("chat_id"):
             async def enc_title():
                 rest = {k: v for k, v in args.items() if k != "title"}

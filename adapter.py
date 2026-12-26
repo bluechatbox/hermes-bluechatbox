@@ -53,6 +53,8 @@ from .client import (
 from . import sidechats
 from . import groups as groups_mod
 from . import e2e as e2e_mod
+from . import commands as commands_mod
+from .voice import as_voice_note
 from .limits import MessageFiles
 
 logger = logging.getLogger(__name__)
@@ -284,6 +286,11 @@ class NotForGroupError(BcbError):
         super().__init__("I can only share files from my computer here when my owner asks for them.")
 
 
+# The list behind "/": everyday ones first. Left out: what cards do, and what's about other messengers.
+COMMANDS_FIRST = ["new", "status", "model", "stop", "compress", "reasoning", "usage", "voice", "help"]
+COMMANDS_HIDDEN = {"start", "approve", "deny", "topic", "sethome"}
+
+
 class BlueChatBoxAdapter(BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True
@@ -334,6 +341,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._jobs_sent_at = 0.0
         self._jobs_mtime: Optional[float] = None
         self._jobs_dirty = True
+        self._commands = commands_mod.Reporter()
+        self._commands_at = 0.0
         self._jobs_task: Optional[asyncio.Task] = None
         self._home: Optional[str] = None  # this profile's Hermes home (its own cron store)
 
@@ -379,6 +388,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 self._group(g)
         groups_mod.set_owner_lookup(lambda: (self._state or {}).get("owner_user_id") or "")
         self._side_on = bool(((who or {}).get("features") or {}).get("side_chats"))
+        self._commands.features(who)
         self._tasks_on = bool(((who or {}).get("features") or {}).get("long_tasks"))
         await self._set_capabilities()
         if self._side_on:
@@ -494,6 +504,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 for t in list(self._tracks.values()):
                     if t.get("card") and not t.get("done") and not t.get("stopped"):
                         await self._edit_card(t, "running", strict=True)
+                self._commands.dirty = True
                 self._jobs_dirty = True
                 await self._report_jobs(force=True)  # the Scheduled list again, in the new mode
                 await e.resync_done(str(it.get("chat_id")), str(it["since"]) if it.get("since") else None)
@@ -1845,6 +1856,43 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             self._jobs_dirty = True
             logger.info("[%s] Couldn't report scheduled jobs: %s", self.name, str(e)[:160])
 
+    def _command_list(self) -> Optional[List[Dict[str, Any]]]:
+        """What the owner can type after "/" here: Hermes's own commands for messengers, plugins' and skills'."""
+        try:
+            from hermes_cli import commands as hc
+        except Exception:
+            return None
+        gates = hc._resolve_config_gates() if hasattr(hc, "_resolve_config_gates") else None
+        rows: List[commands_mod.Row] = []
+        for c in hc.COMMAND_REGISTRY:
+            if hc._is_gateway_available(c, gates):
+                rows.append((c.name, c.describe() if hasattr(c, "describe") else c.description, bool(c.args_hint), "command"))
+        try:
+            rows += [(n, d, bool(h), "command") for n, d, h in hc._iter_plugin_command_entries()]
+        except Exception:
+            pass
+        try:
+            from hermes_cli.commands_platforms import _iter_gateway_skills
+
+            rows += [(key, info.get("description"), True, "skill") for key, info, _ in _iter_gateway_skills("bluechatbox")]
+        except Exception as e:
+            logger.debug("[%s] skills for the command list: %s", self.name, e)
+        return commands_mod.arrange(rows, COMMANDS_FIRST, COMMANDS_HIDDEN)
+
+    async def _report_commands(self) -> None:
+        if not self._client:
+            return
+        try:
+            now = time.time()
+            if not self._commands.dirty and now - self._commands_at < 600:
+                return  # reading the skills folder every few seconds isn't needed
+            self._commands_at = now
+            await self._commands.tick(self._client.call, lambda: asyncio.to_thread(self._command_list))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("[%s] command list: %s", self.name, str(e)[:160])
+
     async def _jobs_loop(self) -> None:
         """Keeps the app's Scheduled list current: on start, whenever Hermes's cron file changes, and every
         half hour."""
@@ -1857,6 +1905,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                     self._jobs_dirty = True
                 await self._report_jobs(force=first)
                 first = False
+                await self._report_commands()
                 await asyncio.sleep(10)
             except asyncio.CancelledError:
                 return
@@ -2251,11 +2300,12 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
 
     async def _send_file(
         self, chat_id: str, src: str, caption: Optional[str] = None, file_name: Optional[str] = None,
-        spoken: bool = False,
+        spoken: bool = False, voice: bool = False,
     ) -> SendResult:
         """Outside the owner's own chats (in groups), a file from this computer goes out only in a turn the
         owner started. In anyone else's turn, or when it isn't known whose it is, only files in Hermes's media
-        cache folders do. ``spoken``: a voice reply Hermes itself just made (see send_voice)."""
+        cache folders do. ``spoken``: a voice reply Hermes itself just made (see send_voice).
+        ``voice``: speech, which goes out as a voice note."""
         if not self._client:
             return SendResult(success=False, error="BlueChatBox is not connected")
         chat_id = self._target(chat_id)
@@ -2271,6 +2321,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             else:
                 cache_only = not self._is_owner_chat(chat_id) and not groups_mod.turn_from_owner() and not spoken
                 data, name, mime = self._read_local(src, cache_only)
+                note = await as_voice_note(base64.b64decode(data), name) if voice else None
+                if note:
+                    data, file_name, mime = base64.b64encode(note[0]).decode(), note[1], note[2]
                 args.update(data_base64=data, filename=file_name or name)
                 if mime:
                     args["mime_type"] = mime
@@ -2307,7 +2360,10 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         # the owner's files: it goes to whoever was answered.
         real = Path(str(audio_path)).resolve()
         spoken = real.parent == (Path(tempfile.gettempdir()) / "hermes_voice").resolve() and real.name.startswith("tts_reply_")
-        return await self._send_file(chat_id, audio_path, caption, spoken=spoken)
+        # Speech becomes a voice note: that reply, what the agent's speech tool made, and sound marked as voice. A song
+        # stays the file it is.
+        made = real.name.startswith("tts_") and groups_mod.in_media_cache(real)
+        return await self._send_file(chat_id, audio_path, caption, spoken=spoken, voice=spoken or made or bool(kwargs.get("is_voice")))
 
     async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **kwargs) -> SendResult:
         return await self._send_file(chat_id, video_path, caption)
