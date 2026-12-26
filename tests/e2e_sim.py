@@ -495,6 +495,19 @@ async def main():
     ok(srv.messages[-1]["e2e"] and owner.read(srv.messages[-1])["text"] == "reply after the restart", "...and its reply goes out encrypted")
     r = await c.call("list_owner_chats", {})
     ok(r["chats"][0]["title"] == "" and e3.kept_title(SIDE) == "Japan trip, day 2", "the old title can't be opened in the new group, but is still kept here")
+    # The owner signs in on another device: what was encrypted before can't be opened there, so it's sent again.
+    added = []; e3.on_devices_added = lambda: added.append(1)
+    await c.call("send_message", {"chat_id": MAIN, "content": "before the tablet"})
+    tablet = bcb_mls.Device(f"{OWNER}/tablet".encode()); owner.catch_up(); gid = MAIN.encode(); epoch = owner.d.epoch(gid)
+    k = owner.d.change_members(gid, [tablet.key_package()], [])
+    srv.e2e(OWNER, {"action": "submit_commit", "epoch": epoch, "commit": b64(k.commit), "welcomes": [{"device_id": "tablet", "welcome": b64(k.welcome)}]})
+    owner.d.apply_pending_commit(gid); e3._synced.clear()
+    owner.send(MAIN, "written after adding the tablet"); await pull(len(srv.messages))   # seen while reading, not sending
+    ok(added == [1], "a new device of the owner's is noticed while reading")
+    await c.call("send_message", {"chat_id": MAIN, "content": "after the tablet"})
+    tablet.join(k.welcome)
+    ok(added == [1] and json.loads(bytes(tablet.process(gid, unb64(srv.messages[-1]["e2e"]["msg"])).plaintext))["text"] == "after the tablet", "...once, and it can read what comes next")
+
     many = [{"name": f"skill_{i}", "description": "x" * 120, "takes_text": True, "group": "skill"} for i in range(150)]
     await c.call("report_commands", {"commands": many})
     got = owner.read({"e2e": srv.commands["e2e"], "chat_id": MAIN}) if not srv.commands["commands"] else {}

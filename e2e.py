@@ -269,6 +269,7 @@ class E2e:
         self._states: Dict[str, Any] = {}
         self._sent_chat: Dict[str, str] = {}
         self._synced: Dict[str, Dict[str, float]] = {}
+        self._group_size: Dict[str, int] = {}
         self._files: Dict[str, Dict[str, Any]] = {}
         self._last_on: Optional[bool] = None
         self._known_on: Dict[str, bool] = {}  # last confirmed on/off per chat (also saved in state.json)
@@ -677,6 +678,15 @@ class E2e:
             break
         else:
             return False
+        # New devices can't read titles, jobs and commands encrypted before they joined: let the channel send them again.
+        size, before = len(d.members(g)), self._group_size.get(main)
+        self._group_size[main] = size
+        # (`on` only says whether we may join: a new device is often seen first while reading what the owner sent.)
+        if (on or (st or {}).get("on")) and before is not None and size > before and self.on_devices_added:
+            try:
+                self.on_devices_added()
+            except Exception as e:
+                logger.debug("bluechatbox e2e: after a new device: %s", e)
         self._synced[main] = last
         return True
 
