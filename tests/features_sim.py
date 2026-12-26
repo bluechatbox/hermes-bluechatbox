@@ -243,6 +243,7 @@ async def main():
     b = make(); lst = b._command_list(); names = [c["name"] for c in lst]
     ok(names[:5] == ["new", "status", "model", "stop", "compress"] and not {"approve", "deny", "start", "sethome"} & set(names),
        "Hermes's commands: everyday ones first, none that cards do")
+    ok(not any(c["takes_text"] for c in lst if c["name"] in ("new", "status", "stop", "help", "usage")) and lst[2]["takes_text"], "a tap sends the everyday ones at once")
     ok(len(set(names)) == len(names) <= 150 and all(len(c["name"]) <= 32 and len(c["description"]) <= 120 for c in lst), "all within the limits")
     commands = sys.modules["bcbplug.commands"]
     lst = commands.arrange([("zeta", "Z", True, "skill"), ("help", "H", False, "command"), ("/new", "N", False, "command"), ("alpha", "A\n  b", True, "skill"),

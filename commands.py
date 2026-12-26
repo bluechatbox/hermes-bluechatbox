@@ -9,6 +9,8 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 MOST = 150
+# Words can follow these, but they hardly ever do: a tap sends them at once.
+AT_ONCE = {"new", "status", "stop", "compact", "compress", "help", "usage", "whoami"}
 ASK_AGAIN = 3600     # seconds between looks for the feature while it's off
 RETRY = 600          # ...and after a report that failed
 
@@ -29,7 +31,7 @@ def arrange(rows: Iterable[Row], first: List[str], hidden: Set[str]) -> List[Dic
         if not NAME.match(name) or name in seen or name in hidden:
             continue
         seen.add(name)
-        out.append({"name": name, "description": _line(description, 120), "takes_text": bool(takes_text),
+        out.append({"name": name, "description": _line(description, 120), "takes_text": bool(takes_text) and (group == "skill" or name not in AT_ONCE),
                     "group": "skill" if group == "skill" else "command"})
     commands = [c for c in out if c["group"] == "command"]
     commands.sort(key=lambda c: first.index(c["name"]) if c["name"] in first else len(first))
