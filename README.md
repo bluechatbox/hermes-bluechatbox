@@ -39,7 +39,7 @@ Telegram or Discord. Messages you send while it's off are answered when it start
 
 - Text both ways. Replies over 4,000 characters are split into several messages at paragraph breaks.
 - Photos, files and voice notes you send reach your agent as files; voice notes are transcribed if
-  you have speech-to-text set up in Hermes. Your agent can send images and files up to 10 MB.
+  you have speech-to-text set up in Hermes. One message can hold up to 20 files and 100 MB. Your agent can send images and files up to 10 MB.
 - "typing…" shows while your agent works, with what it's doing when it uses a tool ("Searching the web…").
 - Your agent can react to your messages with an emoji (the `bluechatbox_react` tool, on for
   BlueChatBox only). Turn it off with `hermes tools`.

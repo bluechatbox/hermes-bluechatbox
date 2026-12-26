@@ -53,6 +53,7 @@ from .client import (
 from . import sidechats
 from . import groups as groups_mod
 from . import e2e as e2e_mod
+from .limits import MessageFiles
 
 logger = logging.getLogger(__name__)
 
@@ -712,14 +713,17 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         media_types: List[str] = []
         kinds: List[str] = []
         problems: List[str] = []
+        incoming = MessageFiles(self._download, self._max_in())
         for a in items:
-            cached, problem = await self._download(a)
+            cached, problem = await incoming.next(a)
             if cached:
                 media_urls.append(cached.path)
                 media_types.append(cached.media_type)
                 kinds.append(cached.kind)
-            else:
+            elif problem:
                 problems.append(problem)
+        if incoming.skipped:
+            problems.append(incoming.note())
         if problems:
             try:
                 await self._send_text(cid, "I couldn't open: " + "; ".join(problems) + ".", mid)
@@ -808,53 +812,57 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 return body or None, x.get("author"), bool(x.get("is_ai"))
         return None, None, False
 
-    async def _download(self, a: Dict[str, Any]):
-        name = _safe_name(a.get("name") or ("image" if a["kind"] == "image" else "file"), a.get("mime", ""))
+    def _max_in(self) -> int:
         try:
             from gateway.platforms.base import get_inbound_media_max_bytes
 
-            limit = get_inbound_media_max_bytes() or DEFAULT_MAX_IN_BYTES
+            return get_inbound_media_max_bytes() or DEFAULT_MAX_IN_BYTES
         except Exception:
-            limit = DEFAULT_MAX_IN_BYTES
-        mb = round(limit / 1048576)
+            return DEFAULT_MAX_IN_BYTES
+
+    async def _download(self, a: Dict[str, Any], limit: int):
+        """One file of at most ``limit`` bytes: (file, size, problem, too_large)."""
+        name = _safe_name(a.get("name") or ("image" if a["kind"] == "image" else "file"), a.get("mime", ""))
+        mb = round(self._max_in() / 1048576)
         if a.get("bytes") and a["bytes"] > limit:
-            return None, f"{name} is over {mb} MB"
+            return None, 0, f"{name} is over {mb} MB", True
         if e2e_mod.E2e.is_file_link(a.get("url", "")):
             if not self._e2e:
-                return None, f"{name} could not be opened"
+                return None, 0, f"{name} could not be opened", False
             try:
                 got = await self._e2e.file_for(a["url"], limit)
             except Exception as e:
                 logger.debug("[%s] encrypted file: %s", self.name, e)
-                return None, f"{name} is over {mb} MB" if "too large" in str(e) else f"{name} could not be opened"
+                big = "too large" in str(e)
+                return None, 0, f"{name} is over {mb} MB" if big else f"{name} could not be opened", big
             if not got:
-                return None, f"{name} could not be opened"
+                return None, 0, f"{name} could not be opened", False
             kind = "image" if a["kind"] == "image" else None
             cached = cache_media_bytes(got["bytes"], filename=name, mime_type=got.get("mime") or a.get("mime") or "", default_kind=kind)
-            return (cached, "") if cached else (None, f"{name} could not be opened")
+            return (cached, len(got["bytes"]), "", False) if cached else (None, 0, f"{name} could not be opened", False)
         if not is_allowed_attachment_url(a["url"], (self._state or {}).get("base_url") or DEFAULT_BASE):
-            return None, f"{name} could not be downloaded"
+            return None, 0, f"{name} could not be downloaded", False
         try:
             async with self._dl.stream("GET", a["url"], headers={"User-Agent": "hermes-bluechatbox"}) as r:
                 if r.status_code != 200:
-                    return None, f"{name} could not be downloaded"
+                    return None, 0, f"{name} could not be downloaded", False
                 if int(r.headers.get("content-length") or 0) > limit:
-                    return None, f"{name} is over {mb} MB"
+                    return None, 0, f"{name} is over {mb} MB", True
                 chunks, total = [], 0
                 async for chunk in r.aiter_bytes():
                     total += len(chunk)
                     if total > limit:
-                        return None, f"{name} is over {mb} MB"
+                        return None, 0, f"{name} is over {mb} MB", True
                     chunks.append(chunk)
                 mime = a.get("mime") or (r.headers.get("content-type") or "").split(";")[0].strip()
             kind = "image" if a["kind"] == "image" else None
             cached = cache_media_bytes(b"".join(chunks), filename=name, mime_type=mime, default_kind=kind)
             if not cached:
-                return None, f"{name} could not be opened"
-            return cached, ""
+                return None, 0, f"{name} could not be opened", False
+            return cached, total, "", False
         except Exception as e:
             logger.debug("[%s] download failed: %s", self.name, e)
-            return None, f"{name} could not be downloaded"
+            return None, 0, f"{name} could not be downloaded", False
 
     # -- outbound -----------------------------------------------------------
 
@@ -1532,14 +1540,17 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         media_types: List[str] = []
         kinds: List[str] = []
         problems: List[str] = []
+        incoming = MessageFiles(self._download, self._max_in())
         for a in items:
-            cached, problem = await self._download(a)
+            cached, problem = await incoming.next(a)
             if cached:
                 media_urls.append(cached.path)
                 media_types.append(cached.media_type)
                 kinds.append(cached.kind)
-            else:
+            elif problem:
                 problems.append(problem)
+        if incoming.skipped:
+            problems.append(incoming.note())
         if problems:
             try:
                 await self._send_text(cid, "I couldn't open: " + "; ".join(problems) + ".", mid)

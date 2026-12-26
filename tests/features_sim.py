@@ -313,6 +313,13 @@ async def main():
        "without the gateway: any file to the owner's chats, only cache files anywhere else")
     hbase.MEDIA_DELIVERY_SAFE_ROOTS = old_roots
 
+    # --- one message's files together -------------------------------------------------------------------
+    pics = "hermes, look " + " ".join(f"![](https://example.com/{i}.png)" for i in range(25))
+    for where, m in (("the owner's chat", msg(pics, sender=OWNER, chat_id=MAIN, chat_kind="dm", id="many-1")), ("a group", msg(pics, id="many-2"))):
+        a = make(); await a._on_message(m)
+        said = [x["content"] for x in a._client.named("send_message") if "couldn't open" in x["content"]]
+        ok(len(said) == 1 and said[0].count("could not be downloaded") == 20 and "5 more files" in said[0], f"25 files in {where}: the first 20 are tried, and the person is told about the rest")
+
     # --- encryption: a group isn't part of the pair ---------------------------------------------------
     e2e = sys.modules["bcbplug.e2e"]
     E = e2e.E2e.__new__(e2e.E2e)
