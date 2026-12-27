@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -17,7 +18,7 @@ from typing import Any, Dict, Optional
 import httpx
 
 DEFAULT_BASE = "https://bluechatbox.com"
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 # Send our own User-Agent: some default client signatures are refused by the BlueChatBox firewall.
 USER_AGENT = f"hermes-bluechatbox/{VERSION}"
 
@@ -28,6 +29,10 @@ class BcbError(Exception):
 
 class BcbAuthError(BcbError):
     """The agent's sign-in is no longer valid; connect again."""
+
+
+class BcbRemovedError(BcbAuthError):
+    """BlueChatBox says the agent's account is gone: its owner removed it."""
 
 
 # ---------------------------------------------------------------------------
@@ -121,9 +126,76 @@ def _adopt_newer_tokens(state: Dict[str, Any], disk: Optional[Dict[str, Any]]) -
 
 
 def save_state(state: Dict[str, Any]) -> None:
+    if state.get("agent_id") in _removed:
+        return
     with _FileLock():
         _adopt_newer_tokens(state, load_state())
         _write_state(state)
+
+
+# ---------------------------------------------------------------------------
+# An agent its owner removed
+#
+# The owner can remove the agent in BlueChatBox, which deletes its account. The saved sign-in is given up only
+# when BlueChatBox says so in plain words ("agent_removed"), twice in a row: a short outage or a refused sign-in
+# is not enough.
+# ---------------------------------------------------------------------------
+
+_REFUSED = re.compile(r"Connect through OAuth|No profile|\((?:400|401|403)\)|invalid_grant|invalid_token")
+_removed: set = set()  # agents given up here: nothing saves their sign-in again
+
+
+def refused_sign_in(e: BaseException) -> bool:
+    """BlueChatBox refused the sign-in (it wasn't merely out of reach)."""
+    return isinstance(e, BcbAuthError) or bool(_REFUSED.search(str(e)))
+
+
+async def _ask_removed(state: Dict[str, Any]) -> bool:
+    c = BcbClient(state)
+    try:
+        await c.call_raw("whoami")
+        return False
+    except BcbRemovedError:
+        return True
+    except Exception:
+        return False
+    finally:
+        await c.aclose()
+
+
+REMOVED_GAP = 2.0
+
+
+async def confirm_removed(state: Dict[str, Any], e: BaseException) -> bool:
+    """Whether this failure means the account is gone; asks BlueChatBox a second time before saying yes."""
+    if state.get("agent_id") and state.get("agent_id") in _removed:
+        return True
+    if not isinstance(e, BcbRemovedError):
+        return False
+    await asyncio.sleep(REMOVED_GAP)
+    return await _ask_removed(state)
+
+
+async def account_removed(state: Dict[str, Any]) -> bool:
+    """Is a saved agent's account gone?"""
+    return await _ask_removed(state) and await confirm_removed(state, BcbRemovedError("agent_removed"))
+
+
+def forget_agent(state: Dict[str, Any]) -> None:
+    """Forget a removed agent's sign-in, unless another agent has been connected here meanwhile."""
+    with _FileLock():
+        if state.get("agent_id"):
+            _removed.add(state["agent_id"])
+        disk = load_state()
+        if disk and disk.get("agent_id") == state.get("agent_id"):
+            clear_state()
+
+
+def greeting(dm: Any, kind: str, english: str) -> str:
+    """The first hello, in the owner's language when BlueChatBox gives it."""
+    g = dm.get("greetings") if isinstance(dm, dict) else None
+    t = g.get(kind) if isinstance(g, dict) else None
+    return t.strip() if isinstance(t, str) and t.strip() and len(t) <= 1000 else english
 
 
 def clear_state() -> bool:
@@ -217,9 +289,15 @@ class BcbClient:
             if not s.get("refresh_token"):
                 raise BcbAuthError("Not connected to BlueChatBox. Run: hermes bluechatbox connect")
             r = httpx.post(
-                f"{self.base}/agent/token", json={"refresh_token": s["refresh_token"]}, headers=_headers(), timeout=30.0
+                f"{self.base}/agent/token",
+                # with its id, a removed agent is told so
+                json={"refresh_token": s["refresh_token"], **({"user_id": s["agent_id"]} if s.get("agent_id") else {})},
+                headers=_headers(),
+                timeout=30.0,
             )
             if r.status_code in (400, 401):
+                if '"agent_removed"' in r.text:
+                    raise BcbRemovedError("agent_removed: this agent was removed in BlueChatBox")
                 raise BcbAuthError("The BlueChatBox sign-in has expired. Run: hermes bluechatbox connect")
             if r.status_code >= 400:
                 raise BcbError(f"BlueChatBox token refresh failed ({r.status_code})")
@@ -261,6 +339,8 @@ class BcbClient:
             result = msg.get("result") or {}
             if result.get("isError"):
                 texts = [c.get("text", "") for c in result.get("content") or [] if c.get("type") == "text"]
+                if texts and texts[0].startswith("agent_removed:"):
+                    raise BcbRemovedError(texts[0])
                 raise BcbError(" ".join(texts) or f"BlueChatBox {name} failed")
             if "structuredContent" in result:
                 return result["structuredContent"]

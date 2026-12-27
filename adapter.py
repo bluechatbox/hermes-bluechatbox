@@ -45,6 +45,8 @@ from .client import (
     BcbAuthError,
     BcbClient,
     BcbError,
+    confirm_removed,
+    forget_agent,
     is_connected_state,
     load_state,
     save_state,
@@ -104,6 +106,7 @@ MAX_OUT_BYTES = 10 * 1024 * 1024  # send_file data_base64 limit
 DEFAULT_MAX_IN_BYTES = 16 * 1024 * 1024
 POLL_SECONDS = 25
 RECONNECT_BACKOFF = [1, 2, 5, 10, 30, 60]
+AUTH_TRIES = 6  # refused sign-ins in a row before giving up (about 50 seconds)
 # Streaming shows a reply as it's written by editing one message. Each edit is stored in the chat,
 # so edits are spaced out; the last one always goes through.
 STREAM_EDIT_SECONDS = 1.5
@@ -368,10 +371,13 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._client = BcbClient(state, persist=self._save)
         try:
             who = await self._client.call("whoami")
-        except BcbAuthError as e:
-            self._set_fatal_error("bluechatbox_auth", str(e), retryable=False)
-            return False
         except Exception as e:
+            if await confirm_removed(state, e):
+                self._removed_by_owner()
+                return False
+            if isinstance(e, BcbAuthError):
+                self._set_fatal_error("bluechatbox_auth", str(e), retryable=False)
+                return False
             logger.warning("[%s] Could not reach BlueChatBox: %s", self.name, e)
             return False
         owner = (who or {}).get("owner") or {}
@@ -434,6 +440,15 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             await self._client.aclose()
             self._client = None
         await self._dl.aclose()
+
+    def _removed_by_owner(self) -> None:
+        """The owner removed this agent in BlueChatBox: stop, and forget its sign-in."""
+        state = self._state or {}
+        forget_agent(state)
+        said = f"\"{state.get('agent_name') or 'This agent'}\" was removed in BlueChatBox. To connect again, run: hermes bluechatbox connect"
+        logger.error("[%s] %s", self.name, said)
+        self._running = False
+        self._set_fatal_error("bluechatbox_removed", said, retryable=False)
 
     def _save(self, state: Dict[str, Any]) -> None:
         try:
@@ -546,7 +561,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._persist_cursor()
 
     async def _poll_loop(self) -> None:
-        backoff = 0
+        backoff = refused = 0
         while self._running:
             try:
                 r = await self._client.call(
@@ -554,7 +569,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                     self._poll_args(),
                     timeout=POLL_SECONDS + 35,
                 )
-                backoff = 0
+                backoff = refused = 0
                 for m in (r or {}).get("messages") or []:
                     await self._on_message(m)
                 for x in (r or {}).get("reactions") or []:
@@ -576,14 +591,21 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                     self._save(self._state)
             except asyncio.CancelledError:
                 return
-            except BcbAuthError as e:
-                logger.error("[%s] %s", self.name, e)
-                self._set_fatal_error("bluechatbox_auth", str(e), retryable=False)
-                await self._notify_fatal_error()
-                return
             except Exception as e:
                 if not self._running:
                     return
+                if await confirm_removed(self._state or {}, e):
+                    if self._running:
+                        self._removed_by_owner()
+                        await self._notify_fatal_error()
+                    return
+                if isinstance(e, BcbAuthError):
+                    refused += 1  # once can be a hiccup at BlueChatBox: give up only when it keeps saying no
+                    if refused >= AUTH_TRIES:
+                        logger.error("[%s] %s", self.name, e)
+                        self._set_fatal_error("bluechatbox_auth", str(e), retryable=False)
+                        await self._notify_fatal_error()
+                        return
                 delay = RECONNECT_BACKOFF[min(backoff, len(RECONNECT_BACKOFF) - 1)]
                 backoff += 1
                 logger.warning("[%s] Poll error (%s); retrying in %ds", self.name, e, delay)

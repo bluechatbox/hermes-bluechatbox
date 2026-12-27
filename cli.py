@@ -12,8 +12,13 @@ from .client import (
     BcbClient,
     BcbError,
     clear_state,
+    account_removed,
+    confirm_removed,
+    forget_agent,
+    greeting,
     is_connected_state,
     load_state,
+    refused_sign_in,
     save_state,
     sign_up,
     state_path,
@@ -77,6 +82,10 @@ def _configure_hermes(state: dict) -> None:
 
 async def _connect(args: argparse.Namespace) -> int:
     state = load_state()
+    if state and not args.force and await account_removed(state):
+        print(f"{state.get('agent_name')} was removed in BlueChatBox. Connecting a new agent.")
+        forget_agent(state)
+        state = None
     if is_connected_state(state) and not args.force:
         print(f"Already connected as {state.get('agent_name')} (owner: {state.get('owner_name') or state.get('owner_user_id')}).")
         print("To start over with a new agent account: hermes bluechatbox connect --force")
@@ -146,7 +155,7 @@ async def _connect(args: argparse.Namespace) -> int:
         try:
             await client.call("send_message", {
                 "chat_id": state["owner_chat_id"],
-                "content": "Hi! I'm your Hermes agent, now connected to BlueChatBox. What can I help you with?",
+                "content": greeting(dm, "plain", "Hi! I'm your Hermes agent, now connected to BlueChatBox. What can I help you with?"),
             })
         except BcbError:
             pass
@@ -176,7 +185,12 @@ async def _status() -> int:
         who = await client.call("whoami") or {}
         ok = bool(who.get("claimed"))
     except BcbError as e:
+        if await confirm_removed(s, e):
+            print(f"{s.get('agent_name')} was removed in BlueChatBox. To connect again, run: hermes bluechatbox connect")
+            return 1
         print(f"Connected as {s.get('agent_name')}, but BlueChatBox didn't answer: {e}")
+        if refused_sign_in(e):
+            print("If you removed this agent in BlueChatBox, run: hermes bluechatbox connect --force")
         return 1
     finally:
         await client.aclose()
