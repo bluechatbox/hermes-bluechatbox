@@ -56,7 +56,11 @@ HELD = (
 )
 
 
-class HeldError(RuntimeError):
+class NotSentError(RuntimeError):
+    """Refused here, before anything left this computer."""
+
+
+class HeldError(NotSentError):
     def __init__(self) -> None:
         super().__init__(HELD)
 
@@ -140,6 +144,16 @@ def _saved_on(folder: Path, chat: str) -> Optional[bool]:
         return v if isinstance(v, bool) else None
     except (OSError, ValueError, AttributeError):
         return None
+
+
+def guard(client: Any, state: Dict[str, Any], folder: Path) -> "E2e":
+    """Hold a client outside the gateway (cron's own sends, the CLI) to the saved encryption policy. The gateway
+    is the one process that owns the MLS state, so this one never encrypts: E2e is attached but not started, and
+    E2e.call then refuses any send to a chat that's encrypted, held, or can't be checked (see _not_ready).
+    It only reads the saved state."""
+    e = E2e(client, state, folder, lambda s: None)
+    client.e2e = e
+    return e
 
 
 def available() -> bool:
@@ -1432,12 +1446,14 @@ class E2e:
             if on is None:
                 on = _saved_on(self.dir, chat)
             if on is not True:
-                raise RuntimeError(
+                raise NotSentError(
                     f"Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. ({e})"
                 ) from e
         if on:
-            raise RuntimeError(
+            raise NotSentError(
                 "This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute."
+                if available() else
+                "This chat is end-to-end encrypted, but the bluechatbox-mls package isn't installed on this computer, so nothing was sent."
             )
         return await self.c.call_raw(tool, args, timeout=timeout)
 

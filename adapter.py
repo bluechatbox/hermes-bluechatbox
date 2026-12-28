@@ -2422,16 +2422,29 @@ def _env_enablement() -> Optional[dict]:
 
 
 async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id=None, media_files=None, force_document=False):
-    """Deliver from cron or tools when the gateway isn't running in this process."""
+    """Deliver from cron or tools when the gateway isn't running in this process, or its own send failed.
+
+    The gateway owns the encryption keys, so this path can't encrypt. It keeps the same policy as the gateway
+    (e2e.guard): text and files for a chat that's encrypted, or that can't be checked, are refused here."""
     s = load_state()
     if not is_connected_state(s):
         return {"error": "BlueChatBox is not connected. Run: hermes bluechatbox connect"}
     client = BcbClient(s)
+    guard = e2e_mod.guard(client, s, state_dir() / "e2e")
+    last = None
     try:
         target = s["owner_chat_id"]
-        if chat_id and sidechats.is_chat_id(chat_id):
-            target = str(chat_id)  # a side chat; BlueChatBox refuses any chat that isn't the owner's
-        last = None
+        own: Optional[set] = {target}  # the owner's chats; None = couldn't be listed
+        if chat_id and sidechats.is_chat_id(chat_id) and str(chat_id) != target:
+            target = str(chat_id)  # a side chat or a group; BlueChatBox refuses any other chat
+            try:
+                r = await client.call("list_owner_chats", {})
+                own |= {str((c or {}).get("chat_id")) for c in (r or {}).get("chats") or []}
+            except Exception:
+                own = None
+        # The owner's switch covers all of their chats with the agent, and not a group with other people.
+        # When it isn't known which this is, it counts as the owner's.
+        guard.is_pair_chat = lambda c: own is None or c in own
         for i, part in enumerate(split_text(bcb_bullets(message or ""))):
             try:
                 last = await client.call("send_message", {"chat_id": target, "content": part})
@@ -2440,11 +2453,8 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id=Non
                     raise
                 target = s["owner_chat_id"]  # that chat is gone: the main chat instead
                 last = await client.call("send_message", {"chat_id": target, "content": part})
-        cache_only = False
-        if media_files and target != s["owner_chat_id"]:
-            # Only the owner's own chats get any file; nobody's turn is known here.
-            r = await client.call("list_owner_chats", {})
-            cache_only = target not in {str((c or {}).get("chat_id")) for c in (r or {}).get("chats") or []}
+        # Only the owner's own chats get any file; nobody's turn is known here.
+        cache_only = target != s["owner_chat_id"] and (own is None or target not in own)
         for path in media_files or []:
             p = Path(str(path)).resolve()
             if cache_only and not groups_mod.in_media_cache(p):
@@ -2458,6 +2468,9 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id=Non
                 timeout=120,
             )
         return {"success": True, "platform": PLATFORM, "chat_id": target, "message_id": _message_id(last)}
+    except e2e_mod.NotSentError as e:
+        # Nothing left this computer (unless an earlier part had): Hermes may hand it to the gateway again.
+        return {"error": f"BlueChatBox send refused: {e}", **({"retryable": True} if last is None else {})}
     except Exception as e:
         return {"error": f"BlueChatBox send failed: {e}"}
     finally:

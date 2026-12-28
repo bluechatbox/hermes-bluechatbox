@@ -21,8 +21,10 @@ from .client import (
     refused_sign_in,
     save_state,
     sign_up,
+    state_dir,
     state_path,
 )
+from .e2e import NotSentError, guard
 
 WAIT_MINUTES = 15
 
@@ -128,6 +130,7 @@ async def _connect(args: argparse.Namespace) -> int:
     print("Waiting for your approval... (Ctrl+C to stop; run this command again to continue)")
 
     client = BcbClient(state)
+    guard(client, state, state_dir() / "e2e")
     try:
         deadline = time.time() + WAIT_MINUTES * 60
         who = {}
@@ -157,7 +160,7 @@ async def _connect(args: argparse.Namespace) -> int:
                 "chat_id": state["owner_chat_id"],
                 "content": greeting(dm, "plain", "Hi! I'm your Hermes agent, now connected to BlueChatBox. What can I help you with?"),
             })
-        except BcbError:
+        except (BcbError, NotSentError):
             pass
     finally:
         await client.aclose()

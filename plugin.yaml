@@ -1,7 +1,7 @@
 name: bluechatbox
 label: BlueChatBox
 kind: platform
-version: 0.9.8
+version: 0.9.9
 description: >
   Chat with your Hermes agent in BlueChatBox, a free messenger for iPhone,
   Android, Mac and the web. Your agent gets its own BlueChatBox account; you
@@ -26,7 +26,8 @@ provides_hooks:
   - pre_tool_call
 requires_hermes: ">=0.19.0"
 python_dependencies:
-  - "bluechatbox-mls>=0.1.2,<0.2"
+  # Only where it has a build; elsewhere (Windows, say) the plugin runs without encryption.
+  - "bluechatbox-mls>=0.1.2,<0.2 ; sys_platform == 'darwin' or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64'))"
 homepage: https://bluechatbox.com/guides/ai-agent-inbox
 optional_env:
   - name: BLUECHATBOX_ALLOWED_USERS
