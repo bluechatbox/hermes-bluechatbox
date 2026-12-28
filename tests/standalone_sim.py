@@ -6,18 +6,19 @@ anything, so what stops a plain message here is the plugin.
 
   PYTHONPATH=~/.hermes/hermes-agent python tests/standalone_sim.py              every check
   PYTHONPATH=~/.hermes/hermes-agent python tests/standalone_sim.py --windows    as on Windows: no bluechatbox-mls,
-                                                                                no fcntl
+                                                                                no fcntl (on Windows itself, always)
 """
-import asyncio, json, os, shutil, sys, tempfile, threading, time
+import asyncio, functools, json, os, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOWS = "--windows" in sys.argv or sys.platform == "win32"
+REAL = sys.platform == "win32"             # on Windows nothing is pretended
+WINDOWS = REAL or "--windows" in sys.argv
 HOME = Path(tempfile.mkdtemp(prefix="bcb-solo-"))
 os.environ["HERMES_HOME"] = str(HOME)
 shutil.copytree(ROOT, HOME / "plugins" / "bluechatbox", ignore=shutil.ignore_patterns(".git", "tests", "__pycache__"))
 (HOME / "config.yaml").write_text("plugins:\n  enabled: [bluechatbox]\nplatforms:\n  bluechatbox:\n    enabled: true\n")
-if WINDOWS:
+if WINDOWS and not REAL:
     class NoWheel:
         def find_spec(self, name, path=None, target=None):
             if name == "bcb_mls":
@@ -48,7 +49,7 @@ from gateway.config import Platform, PlatformConfig
 ok(platform_registry.is_registered("bluechatbox"), "Hermes loads the plugin and registers the platform")
 if WINDOWS:
     ok(not E.available(), "without the encryption package")
-    _fl = C._FileLock
+if WINDOWS and not REAL:
     import builtins; _imp = builtins.__import__
     def no_fcntl(name, *a, **k):
         if name == "fcntl" and (a and a[0] or {}).get("__name__") == C.__name__:
@@ -140,6 +141,7 @@ lanes = []
 send, alone = live.send, A._standalone_send
 async def live_send(*a, **k):
     r = await send(*a, **k); lanes.append(("gateway", r.success)); return r
+@functools.wraps(alone)  # Hermes reads the signature to know which options it takes
 async def alone_send(*a, **k):
     r = await alone(*a, **k); lanes.append(("fallback", bool(r.get("success")))); return r
 live.send = live_send
