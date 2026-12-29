@@ -4,6 +4,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:  # by hand: macOS too
 
 permissions:
   contents: read
@@ -13,10 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # GitHub often has no free Mac for hours and then fails the run, so macOS runs only when started by hand.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest","ubuntu-latest","macos-latest"]' || '["windows-latest","ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    # GitHub often has no free Mac for hours and then fails the job without running it.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     timeout-minutes: 20
     defaults:
       run:
