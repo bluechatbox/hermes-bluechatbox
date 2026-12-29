@@ -180,8 +180,8 @@ def _key_of(mid: str, msg: str) -> str:
     return f"{mid}:{h[:16]}"
 
 
-def _title_key(msg: str) -> str:
-    return "t:" + base64.urlsafe_b64encode(hashlib.sha256(msg.encode()).digest()).decode().rstrip("=")
+def _title_key(msg: str, field: str = "title") -> str:
+    return field[0] + ":" + base64.urlsafe_b64encode(hashlib.sha256(msg.encode()).digest()).decode().rstrip("=")
 
 
 def _user_id_from_token(token: str) -> str:
@@ -254,6 +254,20 @@ def _write_secret(p: Path, data: bytes) -> None:
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":  # os.kill(pid, 0) would send it a Ctrl-C there
+        import ctypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5  # access denied: it's there, someone else's
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
     try:
         os.kill(pid, 0)
         return True
@@ -302,7 +316,7 @@ class E2e:
         self._in_rows: Dict[int, Any] = {}
         self._shown: Dict[int, Any] = {}
         # Titles decrypted and checked here (by id(chat object)).
-        self._ok_titles: Dict[int, Any] = {}
+        self._ok_fields: Dict[Any, Any] = {}  # (id of an object, field) -> the object, when it was decrypted and checked here
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -1238,29 +1252,82 @@ class E2e:
         self._save_soon()
         return e
 
-    def _bound_to(self, p: Dict[str, Any], chat: Optional[str], gen: int) -> bool:
-        """Whether an opened title belongs where the server put it: checked against whatever it carries (titles
-        from before this format carry nothing). One made for another chat, another generation, or older than
-        one already accepted, is refused."""
+    def _bound_to(self, p: Dict[str, Any], field: str, chat: Optional[str], gen: int) -> bool:
+        """Whether an opened title, Instructions or picture belongs where the server put it: the owner's app says
+        inside the encryption which chat and field it is for, in which generation, and a revision. One made for
+        another chat or generation, or older than one already accepted, is refused. Instructions must carry all of
+        that (they reach the model as the owner's standing instructions); a title is checked against whatever it
+        carries (titles from before this format carry nothing)."""
         b = p.get("bind") or {}
-        if "field" in b and b["field"] != "title":
+        strict = field == "description"
+        if b.get("field") != field if "field" in b else strict:
             return False
-        if "for" in b and (not chat or b["for"] != chat):
+        if (not chat or b["for"] != chat) if "for" in b else strict:
             return False
-        if "gen" in b and b["gen"] != gen:
+        if b["gen"] != gen if "gen" in b else strict:
             return False
         if "rev" not in b or not chat:
-            return True
+            return not strict
         revs = self._st.setdefault("revs", {})
-        key = f"{chat}:title"
+        key = f"{chat}:{field}"
         if int(b["rev"]) < int(revs.get(key) or 0):
             return False
         revs[key] = int(b["rev"])
         return True
 
+    def field_ok(self, o: Any, field: str) -> bool:
+        """Whether this chat's title, Instructions or picture came out of the encryption and passed its checks here."""
+        return isinstance(o, dict) and self._ok_fields.get((id(o), field)) is o
+
     def title_ok(self, o: Any) -> bool:
-        """Whether this chat's title came out of the encryption and passed its checks here."""
-        return isinstance(o, dict) and self._ok_titles.get(id(o)) is o
+        return self.field_ok(o, "title")
+
+    def _keep_side(self, chat: str, gen: int, field: str, value: Optional[Dict[str, Any]]) -> None:
+        """What this install last decrypted and checked, to hand back after the owner's new device restarts encryption."""
+        kept = self._st.setdefault("kept", {})
+        cur = {**(kept.get(chat) or {}), "gen": gen}
+        cur.pop(field, None)
+        if value:
+            cur[field] = value
+        if "description" in cur or "photo" in cur:
+            kept[chat] = cur
+        else:
+            kept.pop(chat, None)
+
+    async def restore_sides(self, chats: List[Dict[str, Any]]) -> int:
+        """After the owner's device restarts encryption: the side chats whose Instructions or picture are still there but
+        can't be opened in the new group get the copy checked here, encrypted again (the server takes it only then)."""
+        main = self.owner_chat
+        s = await self.chat_state(main)
+        if not s.get("on"):
+            return 0
+        gen, n = int(s.get("generation") or 0), 0
+        for c in chats:
+            chat = str(c.get("chat_id") or "")
+            k = (self._st.get("kept") or {}).get(chat)
+            if not k or c.get("is_main") or int(k.get("gen") or 0) >= gen:
+                continue
+            args: Dict[str, Any] = {}
+            for field, blob in (("description", "description_e2e"), ("photo", "image_e2e")):
+                v = k.get(field)
+                if not v or not c.get(blob) or self.field_ok(c, field):
+                    continue
+                rev = max(int(time.time() * 1000), int((self._st.get("revs") or {}).get(f"{chat}:{field}") or 0) + 1, int(v.get("rev") or 0) + 1)
+                bind = {"for": chat, "field": field, "gen": gen, "rev": rev}
+                more = {"main": v.get("main") or ""} if field == "photo" else {}
+                e = await self._encrypt(main, {field: v["text"], **more, **bind, "restored": True})
+                self._keep(_title_key(e["msg"], field), {"chat_id": main, "text": v["text"], "at": time.time(), "bind": bind, "seen": gen, **more})
+                args[blob] = {"v": 2, "epoch": int(e["epoch"]), "msg": str(e["msg"])}
+            if not args:
+                continue
+            try:
+                await self._e2e("restore_side_chat", {"chat_id": chat, **args})
+                k["gen"] = gen
+                n += 1
+            except Exception as ex:
+                logger.warning("bluechatbox e2e: couldn't hand back a side chat's Instructions or picture: %s", ex)
+        self._save_soon()
+        return n
 
     def kept_title(self, chat: str) -> Optional[str]:
         """The newest title of a side chat that this install decrypted and checked, or sent, at some point."""
@@ -1271,27 +1338,29 @@ class E2e:
         return best.get("text") if best else None
 
     async def _decrypt_titles(self, r: Any) -> None:
-        """Encrypted side-chat titles in a result (title_e2e) are opened in place. While the pair is encrypted
-        only the encrypted title counts: a plain one beside it, or instead of it, is dropped, so the server
-        can't name the owner's chats."""
-        items: List[Dict[str, Any]] = []
+        """Encrypted side-chat titles and Instructions in a result (title_e2e, description_e2e) are opened in place.
+        While the pair is encrypted only the encrypted one counts: a plain one beside it, or instead of it, is
+        dropped, so the server can't name the owner's chats or put instructions in the owner's mouth."""
+        blobs = {"title_e2e": "title", "description_e2e": "description", "image_e2e": "photo"}
+        items: List[Any] = []  # (object, field, blob, the chat it's said to be for)
 
-        def walk(x: Any) -> None:
+        def walk(x: Any, chat: Optional[str]) -> None:
             if isinstance(x, list):
                 for y in x:
-                    walk(y)
+                    walk(y, chat)
                 return
             if not isinstance(x, dict):
                 return
-            t = x.get("title_e2e")
-            if isinstance(t, dict) and isinstance(t.get("msg"), str):
-                items.append(x)
+            chat = x["chat_id"] if isinstance(x.get("chat_id"), str) else chat
+            for k, field in blobs.items():
+                if isinstance(x.get(k), dict) and isinstance(x[k].get("msg"), str):
+                    items.append((x, field, x[k], chat))
             for k, v in x.items():
-                if k != "title_e2e":
-                    walk(v)
+                if k not in blobs:
+                    walk(v, chat)
 
-        walk(r)
-        carriers: List[Dict[str, Any]] = []
+        walk(r, None)
+        carriers: List[Any] = []
 
         def collect(x: Any) -> None:
             if isinstance(x, list):
@@ -1300,10 +1369,9 @@ class E2e:
                 return
             if not isinstance(x, dict):
                 return
-            if isinstance(x.get("title"), str) and x["title"]:
-                carriers.append(x)
+            carriers.extend((x, f) for f in ("title", "description") if isinstance(x.get(f), str) and x[f])
             for k, v in x.items():
-                if k != "title_e2e":
+                if k not in blobs:
                     collect(v)
 
         collect([r.get("chats"), r.get("chat_events")] if isinstance(r, dict) else [])
@@ -1322,8 +1390,8 @@ class E2e:
                     try:
                         await self._load()
                         synced = False
-                        for o in items:
-                            key = _title_key(o["title_e2e"]["msg"])
+                        for o, field, blob, where in items:
+                            key = _title_key(blob["msg"], field)
                             p = self._plain.get(key)
                             if not p and main:
                                 try:
@@ -1331,37 +1399,43 @@ class E2e:
                                         synced = True
                                         await self._sync(main, False)
                                     g = _gid(main)
-                                    if int(o["title_e2e"].get("epoch") or 0) > int(self._device.epoch(g)):
+                                    if int(blob.get("epoch") or 0) > int(self._device.epoch(g)):
                                         await self._sync(main, False, True)
-                                    got = self._device.process(g, _unb64(o["title_e2e"]["msg"]))
+                                    got = self._device.process(g, _unb64(blob["msg"]))
                                     body = json.loads(bytes(got.plaintext).decode())
                                     if got.kind != "app" or body.get("chat_id") != main:
                                         raise RuntimeError("not this pair's")
                                     bind = {k: body[k] for k in ("for", "field") if isinstance(body.get(k), str)}
                                     bind.update({k: body[k] for k in ("gen", "rev") if isinstance(body.get(k), int)})
-                                    p = {"chat_id": main, "text": str(body.get("title") or ""), "at": time.time(), "bind": bind}
+                                    p = {"chat_id": main, "text": str(body.get(field) or ""), "at": time.time(), "bind": bind, "seen": gen,
+                                         **({"main": str(body.get("main") or "")} if field == "photo" else {})}
                                 except Exception:
                                     p = {"chat_id": main, "text": None, "failed": "unreadable", "at": time.time()}
                                 self._keep(key, p)
-                            where = o.get("chat_id") if isinstance(o.get("chat_id"), str) else None
-                            ok = bool(p) and p.get("text") is not None and self._bound_to(p, where, gen)
+                            ok = bool(p) and p.get("text") is not None and self._bound_to(p, field, where, gen)
+                            if field == "photo":  # only its key is remembered; the picture itself isn't used here
+                                if on and ok and where and p["text"] and p.get("seen") == gen:
+                                    self._keep_side(where, gen, "photo", {"text": p["text"], "main": p.get("main") or ""})
+                                    self._ok_fields[(id(o), field)] = o
+                                continue
                             if on:
-                                o["title"] = p["text"] if ok else ""
-                                opened.add(id(o))
+                                o[field] = p["text"] if ok else ""
+                                opened.add((id(o), field))
                                 if ok:
-                                    self._ok_titles[id(o)] = o
-                            elif ok and not o.get("title"):
-                                o["title"] = p["text"]
+                                    self._ok_fields[(id(o), field)] = o
+                                    if field == "description" and where:
+                                        self._keep_side(where, gen, field, {"text": p["text"], "rev": (p.get("bind") or {}).get("rev")} if p["text"] else None)
+                            elif ok and not o.get(field):
+                                o[field] = p["text"]
+                        while len(self._ok_fields) > 3000:
+                            self._ok_fields.pop(next(iter(self._ok_fields)))
                     finally:
                         self._save()
         finally:
             if on:  # whatever happened above: in an encrypted pair nothing plain is left standing
-                for o in items:
-                    if id(o) not in opened:
-                        o["title"] = ""
-                for o in carriers:
-                    if id(o) not in opened:
-                        o["title"] = ""
+                for o, field in [*((o, f) for o, f, _, _ in items if f != "photo"), *carriers]:
+                    if (id(o), field) not in opened:
+                        o[field] = ""
 
     async def _on_for_send(self, chat_id: str) -> bool:
         """On or off for a send, always asked fresh (a cached "off" must not let anything go out plain right

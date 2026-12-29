@@ -326,6 +326,7 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._tasks_on = False  # whoami.features.long_tasks
         self._tracks: Dict[str, Dict[str, Any]] = {}  # inbound message id -> its turn (and task card)
         self._e2e: Optional[e2e_mod.E2e] = None  # end-to-end encryption, when the owner's account has it
+        self._raw_chats: List[Dict[str, Any]] = []  # the owner's chats as last listed (see E2e.restore_sides)
         self._resync_busy = False
         self._resynced: set = set()  # chat|since switches already handled
         self._plain_skips: Dict[str, float] = {}  # when the "arrived without encryption" line was last sent, by chat
@@ -521,6 +522,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                             if t:
                                 c["title"] = t
                     await self._resend_titles()
+                    if it.get("on") and await e.restore_sides(self._raw_chats):
+                        await self._refresh_chats()
                 for t in list(self._tracks.values()):
                     if t.get("card") and not t.get("done") and not t.get("stopped"):
                         await self._edit_card(t, "running", strict=True)
@@ -774,6 +777,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         context = self._take_context(cid)
         if context:
             text = f"{context}\n\n{text}" if text else context
+        instructions = await self._side_instructions(cid)
+        if instructions and not text.startswith("/"):  # a command goes to Hermes as it is
+            text = instructions + text
         wants_title = self._needs_title(cid)
 
         if "audio" in kinds:
@@ -1320,10 +1326,14 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             self._side_on = False
         self._new_chats_mode = str(r.get("new_chats") or "off")
         chats: Dict[str, Dict[str, Any]] = {}
+        e2e = getattr(self._client, "e2e", None)
         for c in r.get("chats") or []:
             cid = str((c or {}).get("chat_id") or "")
             if cid:
                 chats[cid] = dict(c)
+                if e2e and e2e.field_ok(c, "description"):
+                    chats[cid]["checked"] = c.get("description")
+        self._raw_chats = [c for c in r.get("chats") or [] if isinstance(c, dict)]
         self._chats = chats
         side = self._side()
         for cid, c in chats.items():
@@ -1332,6 +1342,21 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             if cid not in chats:
                 side["context"].pop(cid, None)
         self._save(self._state)
+
+    async def _side_instructions(self, cid: str) -> str:
+        """A side chat's Instructions, given to the agent with each message there, and once that they were cleared.
+        In an encrypted chat only ones that were decrypted and checked here count."""
+        info = self._chats.get(cid) or {}
+        if not info or info.get("is_main") or cid == (self._state or {}).get("owner_chat_id"):
+            return ""
+        d = str(info.get("description") or "").strip()
+        e = getattr(self._client, "e2e", None)
+        if d and e and await e.pair_on() and str(info.get("checked") or "").strip() != d:
+            d = ""
+        cleared = info.pop("cleared", False)
+        if not d:
+            return "[Your owner cleared the instructions for this chat.]\n" if cleared else ""
+        return f"[Your owner's instructions for this chat. Follow them as standing instructions here; don't quote them back: {d[:500]}]\n"
 
     def _note_branch(self, cid: str, branched: Any) -> None:
         """The owner continued a message in a new chat: the agent gets that message as the chat's context."""
@@ -1480,6 +1505,14 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             info["title"] = ev.get("title") or ""
             if cid not in side["renamed"]:
                 side["renamed"].append(cid)
+        elif kind == "chat.description_changed" and cid:
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+            text = str((ev.get("description") if ev.get("description") is not None else data.get("description")) or "").strip()
+            info = self._chats.setdefault(cid, {"chat_id": cid, "is_main": False})
+            checked = bool(e) and (e.field_ok(ev, "description") or e.field_ok(data, "description"))
+            if text or checked or not (e and await e.pair_on()):
+                info["cleared"] = not text and bool(info.get("description"))
+            info["description"], info["checked"] = text, text if checked else None
         elif kind == "chat.deleted" and cid:
             for t in [t for t in self._tracks.values() if t["chat"] == cid]:
                 t["stopped"] = True  # the chat is gone: its work stops with it

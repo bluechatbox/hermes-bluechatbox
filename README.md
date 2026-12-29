@@ -110,6 +110,7 @@ have several chats with your agent, one per topic. Each chat is its own Hermes s
 - Start one from the chat header, or long-press a message and choose "Continue in new chat": your
   agent gets that message as the new chat's context.
 - A new chat you start is named after your first message; renaming it yourself keeps your name.
+- A side chat's Instructions are followed in that chat ("Reply in Spanish here"), also with encryption on.
 - Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you
   get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
 - A cron job made in a side chat (`deliver=origin`) posts there.
