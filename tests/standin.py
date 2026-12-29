@@ -4,7 +4,9 @@ import json, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
-st = SimpleNamespace(mode="ok", status="old", greetings=None, calls=[], signups=0)
+# What the owner wrote before the agent started for the first time (st.early).
+EARLY = [{"id": "early", "chat_id": "new-chat", "seq": 2, "content": "hi", "sender": {"user_id": "o", "name": "Koala"}}]
+st = SimpleNamespace(early=[], mode="ok", status="old", greetings=None, calls=[], signups=0)
 SAYS = {"removed": "agent_removed: this account no longer exists on BlueChatBox.", "busy": "BlueChatBox couldn't check your sign-in just now. Try again in a moment.",
         "old": "Connect through OAuth (app sign-in tokens aren't accepted), or use an AI-agent account from /agent/identity"}
 
@@ -37,7 +39,7 @@ class H(BaseHTTPRequestHandler):
         if st.mode == "refused": return self.j(200, {"jsonrpc": "2.0", "id": b["id"], "result": {"isError": True, "content": [{"type": "text", "text": SAYS[says()]}]}})
         if n == "wait_for_messages": time.sleep(0.05)
         out = {"whoami": {"user_id": "a", "name": "Fox", "claimed": True, "owner": {"user_id": "o", "name": "Koala"}, "features": {}},
-               "wait_for_messages": {"messages": []}, "e2e": {"available": False}, "send_message": {"message": {"id": "m"}},
+               "wait_for_messages": {"messages": [m for m in st.early if m["seq"] > (b["params"]["arguments"].get("after_seq_by_chat") or {}).get(m["chat_id"], 0)]}, "e2e": {"available": False}, "send_message": {"message": {"id": "m"}},
                "open_owner_dm": {"chat_id": "new-chat", **({"greetings": st.greetings} if st.greetings else {})}}.get(n, {})
         self.j(200, {"jsonrpc": "2.0", "id": b["id"], "result": {"structuredContent": out}})
 
@@ -45,6 +47,11 @@ class H(BaseHTTPRequestHandler):
 _s = ThreadingHTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=_s.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{_s.server_address[1]}"
+
+
+def first_look():
+    """Where the plugin starts reading."""
+    return next((a["after_seq_by_chat"] for n, a in st.calls if n == "wait_for_messages" and "after_seq_by_chat" in a), {})
 
 
 def state(aid="old", **kw):

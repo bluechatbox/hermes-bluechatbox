@@ -7,7 +7,7 @@ from pathlib import Path
 
 os.environ["HERMES_HOME"] = tempfile.mkdtemp()
 ROOT = Path(__file__).resolve().parents[1]; sys.path.insert(0, str(ROOT / "tests"))
-from standin import BASE, st, state
+from standin import BASE, EARLY, first_look, st, state
 pkg = types.ModuleType("bcbplug"); pkg.__path__ = [str(ROOT)]; sys.modules["bcbplug"] = pkg
 def load(n):
     spec = importlib.util.spec_from_file_location(f"bcbplug.{n}", ROOT / f"{n}.py"); m = importlib.util.module_from_spec(spec)
@@ -73,5 +73,8 @@ async def main():
     st.greetings = None; args.force = True; await run_cli(cli._connect, args, answers=["y"])
     ok([x for x in st.calls if x[0] == "send_message"][-1][1]["content"].startswith("Hi! I'm your Hermes agent"), "without a greeting from BlueChatBox: the English one")
     st.status = "old"; args.force = False; r, out = await run_cli(cli._connect, args); ok("Already connected" in out, "a working connection is left alone")
+    st.early = EARLY; st.calls.clear(); a = await up(); await asyncio.sleep(0.5)
+    ok(first_look().get("new-chat") == 0, "what the owner wrote before the first start is read, not skipped")
+    with contextlib.suppress(Exception): await a.disconnect()
 
 asyncio.run(main()); print(f"All {n} checks passed.")
