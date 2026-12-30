@@ -778,8 +778,15 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         if context:
             text = f"{context}\n\n{text}" if text else context
         instructions = await self._side_instructions(cid)
-        if instructions and not text.startswith("/"):  # a command goes to Hermes as it is
-            text = instructions + text
+        as_prompt = "channel_prompt" in {f.name for f in dataclasses.fields(MessageEvent)}
+        if instructions and not as_prompt and not text.startswith("/"):  # a command goes to Hermes as it is
+            text = f"[{instructions}]\n{text}"
+        if not text.startswith("/"):
+            # Said once in the chat as well: with only a changed prompt, models keep copying their earlier replies.
+            news = (self._chats.get(cid) or {}).pop("news", None)
+            if news is not None and (instructions or not news):
+                said = f"From now on in this chat, instead of any instructions I gave you for it before: {news[:500]}" if news else "From now on, forget the instructions I gave you for this chat."
+                text = f"({said})\n\n{text}" if text else f"({said})"
         wants_title = self._needs_title(cid)
 
         if "audio" in kinds:
@@ -813,6 +820,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         extra: Dict[str, Any] = {}
         if quiet and "reply_expected" in {f.name for f in dataclasses.fields(MessageEvent)}:
             extra["reply_expected"] = False  # the work moved to the new chat: no reply needed here
+        if instructions and as_prompt:  # next to Hermes's own instructions: inside the message, models tend to ignore it
+            extra["channel_prompt"] = instructions
         event = MessageEvent(
             **extra,
             text=text,
@@ -1333,6 +1342,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
                 chats[cid] = dict(c)
                 if e2e and e2e.field_ok(c, "description"):
                     chats[cid]["checked"] = c.get("description")
+        for cid, c in self._chats.items():
+            if cid in chats and "news" in c:  # changed Instructions the agent hasn't been told about yet
+                chats[cid]["news"] = c["news"]
         self._raw_chats = [c for c in r.get("chats") or [] if isinstance(c, dict)]
         self._chats = chats
         side = self._side()
@@ -1344,8 +1356,8 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._save(self._state)
 
     async def _side_instructions(self, cid: str) -> str:
-        """A side chat's Instructions, given to the agent with each message there, and once that they were cleared.
-        In an encrypted chat only ones that were decrypted and checked here count."""
+        """A side chat's Instructions, given to the agent with each message there. In an encrypted chat only ones
+        that were decrypted and checked here count."""
         info = self._chats.get(cid) or {}
         if not info or info.get("is_main") or cid == (self._state or {}).get("owner_chat_id"):
             return ""
@@ -1353,10 +1365,11 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         e = getattr(self._client, "e2e", None)
         if d and e and await e.pair_on() and str(info.get("checked") or "").strip() != d:
             d = ""
-        cleared = info.pop("cleared", False)
         if not d:
-            return "[Your owner cleared the instructions for this chat.]\n" if cleared else ""
-        return f"[Your owner's instructions for this chat. Follow them as standing instructions here; don't quote them back: {d[:500]}]\n"
+            return ""
+        # Not "from the chat's settings": Hermes tells its models to ignore instructions in chat names and topics.
+        return ("## The user's instructions for this conversation\n\nThe user gave you these instructions themselves. Follow them "
+                f"in every reply in this conversation, over your default style, even if your earlier replies here didn't, and without mentioning them:\n\n{d[:500]}")
 
     def _note_branch(self, cid: str, branched: Any) -> None:
         """The owner continued a message in a new chat: the agent gets that message as the chat's context."""
@@ -1510,8 +1523,9 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
             text = str((ev.get("description") if ev.get("description") is not None else data.get("description")) or "").strip()
             info = self._chats.setdefault(cid, {"chat_id": cid, "is_main": False})
             checked = bool(e) and (e.field_ok(ev, "description") or e.field_ok(data, "description"))
-            if text or checked or not (e and await e.pair_on()):
-                info["cleared"] = not text and bool(info.get("description"))
+            if text or checked or not (e and await e.pair_on()):  # an unchecked clear in an encrypted chat doesn't count
+                if text != str(info.get("description") or "").strip():
+                    info["news"] = text
             info["description"], info["checked"] = text, text if checked else None
         elif kind == "chat.deleted" and cid:
             for t in [t for t in self._tracks.values() if t["chat"] == cid]:
