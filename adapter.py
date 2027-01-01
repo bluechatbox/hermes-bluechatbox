@@ -413,6 +413,13 @@ class BlueChatBoxAdapter(BasePlatformAdapter):
         self._jobs_task = asyncio.create_task(self._jobs_loop())
         self._mark_connected()
         logger.info("[%s] Connected as %s", self.name, state.get("agent_name") or "agent")
+        if state.get("hello"):  # just connected by `hermes bluechatbox connect`: an answer to it is read from here on
+            try:
+                await self._client.call("send_message", {"chat_id": state["owner_chat_id"], "content": state["hello"]})
+                state.pop("hello", None)
+                self._save(state)
+            except Exception as e:
+                logger.warning("[%s] Couldn't say hello yet: %s", self.name, e)
         return True
 
     async def disconnect(self) -> None:

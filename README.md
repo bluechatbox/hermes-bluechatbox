@@ -11,18 +11,20 @@ directions. It can also message you first, for example with the results of a sch
 ## Set up
 
 ```bash
-hermes plugins install bluechatbox/hermes-bluechatbox
-hermes plugins enable bluechatbox
+hermes plugins install bluechatbox/hermes-bluechatbox --enable
 hermes bluechatbox connect
-hermes gateway restart        # or start it: hermes gateway
 ```
 
 `hermes bluechatbox connect` asks for a name for your agent and for your BlueChatBox username or
 email. BlueChatBox then sends a request to your phone: tap **Approve**, confirm "Is this you?" in
-the terminal, and your agent's chat appears in BlueChatBox. It says hello.
+the terminal, and your agent's chat appears in BlueChatBox.
+
+Hermes takes in a new messenger when its gateway starts, so `connect` then offers to restart the gateway, or to start
+it. It never does that without asking, and if Hermes is working on something, Hermes shows you what and asks again.
+Your agent says hello once it's ready to answer.
 
 No BlueChatBox account yet? Get the free app at https://bluechatbox.com, or press Enter at the
-username prompt and open the link it prints instead.
+username prompt and scan the code with your phone, or open the link above it.
 
 The gateway needs to be running for your agent to receive and answer messages, the same as for
 Telegram or Discord. Messages you send while it's off are answered when it starts again.

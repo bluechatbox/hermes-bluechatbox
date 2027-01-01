@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import shutil
+import subprocess
 import sys
 import time
 
@@ -24,9 +26,10 @@ from .client import (
     state_dir,
     state_path,
 )
-from .e2e import NotSentError, guard
+from .e2e import guard
 
 WAIT_MINUTES = 15
+HELLO_WAIT = 90  # seconds a gateway gets to come up and say hello
 
 
 def register_cli(parser: argparse.ArgumentParser) -> None:
@@ -50,7 +53,9 @@ def dispatch(args: argparse.Namespace) -> int:
     cmd = getattr(args, "bluechatbox_cmd", None) or "status"
     try:
         if cmd == "connect":
-            return asyncio.run(_connect(args))
+            code = asyncio.run(_connect(args))
+            state = load_state()
+            return _bring_up(state) if code == 0 and state and state.get("hello") else code
         if cmd == "disconnect":
             return _disconnect()
         if cmd == "encryption":
@@ -71,6 +76,92 @@ def _ask(prompt: str) -> str:
         return ""
 
 
+def _yes(prompt: str) -> bool:
+    """A question whose usual answer is yes (Enter). Without a terminal nobody can answer, so it's no."""
+    return sys.stdin.isatty() and sys.stdout.isatty() and _ask(prompt).lower() in ("", "y", "yes")
+
+
+def _show_qr(link: str) -> None:
+    """The link as a code to scan with a phone, where it can be drawn."""
+    if not sys.stdout.isatty():
+        return
+    try:
+        import qrcode  # comes with Hermes
+
+        q = qrcode.QRCode(border=2)
+        q.add_data(link)
+        q.print_ascii(invert=True)
+    except Exception:
+        pass
+
+
+def _hermes(*args: str) -> int:
+    """Run one of Hermes's own commands, in this terminal: it asks its own questions there."""
+    try:
+        from hermes_cli.chat_launch import hermes_command  # Hermes's own way to run itself, offered to plugins
+
+        command = hermes_command(args)
+    except Exception:  # an older Hermes
+        command = [shutil.which("hermes") or "hermes", *args]
+    try:
+        return subprocess.call(command)
+    except OSError:
+        return 1
+
+
+def _gateway() -> tuple:
+    """(is the gateway running, is it installed as a background service)"""
+    running = service = False
+    try:
+        from gateway.status import get_running_pid
+
+        running = bool(get_running_pid())
+    except Exception:
+        pass
+    try:
+        from hermes_cli.gateway import _installed_service_kind
+
+        service = bool(_installed_service_kind())
+    except Exception:
+        pass
+    return running, service
+
+
+def _said_hello(seconds: float) -> bool:
+    """The gateway sends the first hello once it's connected, and then takes it out of the saved state."""
+    end = time.time() + seconds
+    while True:
+        s = load_state()
+        if is_connected_state(s) and not s.get("hello"):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.5)
+
+
+def _bring_up(state: dict) -> int:
+    """Hermes takes in a new messenger when its gateway starts. Offer that, never do it unasked; before a restart
+    Hermes itself lists any running work and asks again."""
+    running, service = _gateway()
+    left = "restart Hermes's gateway" if running else "start Hermes's gateway"
+    command = "hermes gateway restart" if running else "hermes gateway start" if service else "hermes gateway"
+    if running and not service:
+        command = "hermes gateway   (after stopping it where it runs now, with Ctrl+C)"
+    elif service:
+        q = ("Hermes needs a restart before your agent can answer. Restart its gateway now? [Y/n] " if running
+             else "Hermes's gateway isn't running. Start it now, so your agent can answer? [Y/n] ")
+        if _yes(q) and _hermes("gateway", "restart" if running else "start") == 0:
+            print("Waiting for your agent to come online...")
+            if _said_hello(HELLO_WAIT):
+                print(f"\nDone. {state['agent_name']} just said hello in BlueChatBox and is ready to answer.")
+                return 0
+    elif _yes("Hermes's gateway isn't running. Start it now? It runs in this window until you close it. [Y/n] "):
+        print(f"{state['agent_name']} says hello in BlueChatBox in a moment. To start it again later: hermes gateway")
+        return _hermes("gateway")
+    print(f"\nOne step left: {left}. {state['agent_name']} then says hello in BlueChatBox.\n  {command}")
+    return 0
+
+
 def _configure_hermes(state: dict) -> None:
     """Let the owner (and only the owner) talk to the agent, and make the owner chat the home channel."""
     try:
@@ -88,6 +179,8 @@ async def _connect(args: argparse.Namespace) -> int:
         print(f"{state.get('agent_name')} was removed in BlueChatBox. Connecting a new agent.")
         forget_agent(state)
         state = None
+    if is_connected_state(state) and state.get("hello") and not args.force:
+        return 0  # approved earlier, but the gateway hasn't started since: only that is left
     if is_connected_state(state) and not args.force:
         print(f"Already connected as {state.get('agent_name')} (owner: {state.get('owner_name') or state.get('owner_user_id')}).")
         print("To start over with a new agent account: hermes bluechatbox connect --force")
@@ -126,6 +219,7 @@ async def _connect(args: argparse.Namespace) -> int:
         print(f"Or enter link code {state.get('claim_code')} in BlueChatBox Settings > AI agents.")
     else:
         print(f"Open this link, sign in to BlueChatBox and approve your agent:\n  {state.get('claim_uri')}")
+        _show_qr(str(state.get("claim_uri") or ""))
         print(f"Or enter link code {state.get('claim_code')} in BlueChatBox Settings > AI agents.")
     print("Waiting for your approval... (Ctrl+C to stop; run this command again to continue)")
 
@@ -154,26 +248,17 @@ async def _connect(args: argparse.Namespace) -> int:
         state["owner_chat_id"] = dm.get("chat_id")
         # A new chat, read from its beginning: what the owner writes before the first start is answered, not skipped.
         state["cursor"] = {state["owner_chat_id"]: 0}
+        # Said by the gateway once it's connected, so nobody answers a hello before the agent can.
+        state["hello"] = greeting(dm, "plain", "Hi! I'm your Hermes agent, now connected to BlueChatBox. What can I help you with?")
         for k in ("claim_code", "claim_uri", "owner_requested"):
             state.pop(k, None)
         save_state(state)
-        try:
-            await client.call("send_message", {
-                "chat_id": state["owner_chat_id"],
-                "content": greeting(dm, "plain", "Hi! I'm your Hermes agent, now connected to BlueChatBox. What can I help you with?"),
-            })
-        except (BcbError, NotSentError):
-            pass
     finally:
         await client.aclose()
 
     _configure_hermes(state)
     print()
     print(f"Connected. {state['agent_name']} is now your contact in BlueChatBox.")
-    print("Next:")
-    print("  hermes plugins enable bluechatbox   (if you haven't yet)")
-    print("  hermes gateway restart              (or start it: hermes gateway)")
-    print("Then say hi to your agent in BlueChatBox.")
     return 0
 
 
