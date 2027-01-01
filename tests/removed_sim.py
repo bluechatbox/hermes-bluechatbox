@@ -84,6 +84,7 @@ async def main():
 
     # the last step: what is offered, and what is run
     cli.HELLO_WAIT = 0.6
+    real_gateway = cli._gateway
     def last(gateway, answer=None, hello=True, code=0):
         client._write_state(state("new-1", hello="hi")); ran, asked = [], []
         def hermes(*a):
@@ -101,5 +102,19 @@ async def main():
     ran, asked, out = last((True, False), True); ok(not ran and not asked and "Ctrl+C" in out, "running in some window: never stopped from here")
     ran, asked, out = last((False, True), True); ok(ran == ["gateway start"] and "ready to answer" in out, "installed but not running: starts it")
     ran, asked, out = last((False, False), True); ok(ran == ["gateway"], "not installed: runs it in this window")
+    for unknown in ((None, True), (True, None), (None, None)):
+        ran, asked, out = last(unknown, True); ok(not ran and not asked and "One step left" in out and "hermes gateway restart" in out, f"Hermes didn't say {unknown}: nothing is offered, only explained")
+
+    # how Hermes's own status commands are read
+    def read(status, installed):
+        cli._hermes_says = lambda *a: status if a == ("gateway", "status") else ('{"available":true,"installed":%s}\n' % installed if installed else "usage: hermes gateway")
+        return real_gateway()
+    for status, installed, want in (
+        ("Launchd plist: /x\n✓ Gateway is supervised by launchd (PID 5)", "true", (True, True)), ("✓ User gateway service is running", "true", (True, True)),
+        ("✗ User gateway service is stopped\n  Run: hermes gateway start", "true", (False, True)), ("✗ Gateway is not running\n\nTo start:", "false", (False, False)),
+        ("✓ Gateway is running (PID: 7)\n  (Running manually, not as a system service)", "false", (True, False)), ("✓ Gateway is running via the default-profile multiplexer", "false", (True, True)),
+        ("✗ No gateway process detected", "true", (False, True)), ("✗ Gateway service is not loaded\n  Run: hermes gateway start", "true", (False, True)),
+        ("✗ Gateway service is not loaded\n  Note: a detached gateway process is running (PID 9)", "true", (None, True)), ("something new", "true", (None, True)), ("✗ Gateway is not running", "", (False, None)), ("", "", (None, None))):
+        ok(read(status, installed) == want, f"status {status[:44]!r}, service {installed or 'unknown'}: {want}")
 
 asyncio.run(main()); print(f"All {n} checks passed.")

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import re
 import shutil
 import subprocess
 import sys
@@ -95,36 +97,49 @@ def _show_qr(link: str) -> None:
         pass
 
 
-def _hermes(*args: str) -> int:
-    """Run one of Hermes's own commands, in this terminal: it asks its own questions there."""
+def _hermes_command(*args: str) -> list:
     try:
         from hermes_cli.chat_launch import hermes_command  # Hermes's own way to run itself, offered to plugins
 
-        command = hermes_command(args)
+        return hermes_command(args)
     except Exception:  # an older Hermes
-        command = [shutil.which("hermes") or "hermes", *args]
+        return [shutil.which("hermes") or "hermes", *args]
+
+
+def _hermes(*args: str) -> int:
+    """Run one of Hermes's own commands, in this terminal: it asks its own questions there."""
     try:
-        return subprocess.call(command)
+        return subprocess.call(_hermes_command(*args))
     except OSError:
         return 1
 
 
+def _hermes_says(*args: str) -> str:
+    """What one of Hermes's own read-only commands prints."""
+    try:
+        r = subprocess.run(_hermes_command(*args), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=False)
+        return r.stdout or ""
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+
+
 def _gateway() -> tuple:
-    """(is the gateway running, is it installed as a background service)"""
-    running = service = False
+    """(is the gateway running, is it a background service), from Hermes's own status commands. None: it didn't say."""
     try:
-        from gateway.status import get_running_pid
-
-        running = bool(get_running_pid())
-    except Exception:
-        pass
-    try:
-        from hermes_cli.gateway import _installed_service_kind
-
-        service = bool(_installed_service_kind())
-    except Exception:
-        pass
-    return running, service
+        service = json.loads(_hermes_says("gateway", "service-status", "--json")).get("installed")
+    except (ValueError, AttributeError):
+        service = None
+    status = _hermes_says("gateway", "status")
+    if "default-profile multiplexer" in status:  # the default profile's gateway serves this one, and restarts it
+        return True, True
+    running = None
+    if re.search(r"detached (gateway|fallback) process is running", status, re.I):
+        pass  # beside its service, or instead of it: not ours to sort out
+    elif re.search(r"Gateway is running|supervised by launchd|gateway service is running|Gateway process running", status):
+        running = True
+    elif re.search(r"Gateway is not running|gateway service is stopped|No gateway process detected|not loaded", status):
+        running = False
+    return running, service if isinstance(service, bool) else None
 
 
 def _said_hello(seconds: float) -> bool:
@@ -143,6 +158,10 @@ def _bring_up(state: dict) -> int:
     """Hermes takes in a new messenger when its gateway starts. Offer that, never do it unasked; before a restart
     Hermes itself lists any running work and asks again."""
     running, service = _gateway()
+    if running is None or service is None:  # never guess: a restart could stop a gateway in someone's open window
+        print(f"\nOne step left: restart Hermes's gateway. {state['agent_name']} then says hello in BlueChatBox.\n"
+              "  hermes gateway restart   (not running yet? hermes gateway)")
+        return 0
     left = "restart Hermes's gateway" if running else "start Hermes's gateway"
     command = "hermes gateway restart" if running else "hermes gateway start" if service else "hermes gateway"
     if running and not service:
